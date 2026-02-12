@@ -432,6 +432,7 @@ impl TcpServer {
                                                     "fake-key".to_string(),
                                                     "set-mouse".to_string(),
                                                     "subscribe".to_string(),
+                                                    "key-input".to_string(),
                                                 ];
                                                 let msg = ServerMessage::HelloOk {
                                                     version,
