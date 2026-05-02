@@ -1575,8 +1575,15 @@ impl Kanata {
                 && let Some(tx) = _tx
             {
                 let key = key_name(hold_info.coord.1);
-                log::warn!("HoldActivated: key={key} coord={:?}", hold_info.coord);
-                match tx.try_send(ServerMessage::HoldActivated { key }) {
+                let reason_str = hold_info.reason.as_str();
+                log::warn!(
+                    "HoldActivated: key={key} reason={reason_str} coord={:?}",
+                    hold_info.coord
+                );
+                match tx.try_send(ServerMessage::HoldActivated {
+                    key,
+                    reason: Some(reason_str.to_string()),
+                }) {
                     Ok(_) => {}
                     Err(error) => {
                         log::error!("could not send HoldActivated event: {}", error);
@@ -1588,8 +1595,15 @@ impl Kanata {
                 && let Some(tx) = _tx
             {
                 let key = key_name(tap_info.coord.1);
-                log::warn!("TapActivated: key={key} coord={:?}", tap_info.coord);
-                match tx.try_send(ServerMessage::TapActivated { key }) {
+                let reason_str = tap_info.reason.as_str();
+                log::warn!(
+                    "TapActivated: key={key} reason={reason_str} coord={:?}",
+                    tap_info.coord
+                );
+                match tx.try_send(ServerMessage::TapActivated {
+                    key,
+                    reason: Some(reason_str.to_string()),
+                }) {
                     Ok(_) => {}
                     Err(error) => {
                         log::error!("could not send TapActivated event: {}", error);
