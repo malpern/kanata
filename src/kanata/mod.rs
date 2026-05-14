@@ -2956,7 +2956,10 @@ impl Kanata {
             && self.caps_word.is_none()
             && self.vkeys_pending_release.is_empty()
             && self.vkeys_to_release.is_empty()
-            && self.managed_repeat_state.as_ref().map_or(true, |s| s.is_idle())
+            && self
+                .managed_repeat_state
+                .as_ref()
+                .map_or(true, |s| s.is_idle())
             && !layout.states.iter().any(|s| {
                 matches!(s, State::SeqCustomPending(_) | State::SeqCustomActive(_))
                     || (pressed_keys_means_not_idle && matches!(s, State::NormalKey { .. }))
