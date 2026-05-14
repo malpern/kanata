@@ -134,6 +134,7 @@ mod delay_tests;
 mod gamepad_sim_tests;
 mod layer_sim_tests;
 mod macro_sim_tests;
+mod managed_repeat_tests;
 mod mouse_sim_tests;
 mod oneshot_tests;
 mod output_chord_tests;
