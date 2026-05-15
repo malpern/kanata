@@ -915,6 +915,24 @@ impl Kanata {
             self.zippy_configs = cfg.zippy_configs;
         }
 
+        self.managed_repeat_state = if cfg.options.managed_repeat {
+            let mut state = ManagedRepeatState::new(
+                cfg.options.managed_repeat_delay,
+                cfg.options.managed_repeat_interval,
+            );
+            for ovr in &cfg.options.managed_repeat_overrides {
+                state.add_override(ovr.key, ovr.delay, ovr.interval);
+            }
+            Some(state)
+        } else {
+            None
+        };
+        self.allow_hardware_repeat = if cfg.options.managed_repeat {
+            false
+        } else {
+            cfg.options.allow_hardware_repeat
+        };
+
         *MAPPED_KEYS.lock() = cfg.mapped_keys;
         // Hand the new projections over *after* MAPPED_KEYS is current, so the
         // releases this produces are gated against the new mapping rather than
