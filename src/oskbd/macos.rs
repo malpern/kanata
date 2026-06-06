@@ -1292,6 +1292,7 @@ pub struct KbdOut {
     use_mouse_wheel_hid: std::cell::Cell<bool>,
     /// Wheel distance below one notch, for `use_mouse_wheel_hid`.
     wheel_notches: WheelNotches,
+    output_suspended: std::sync::atomic::AtomicBool,
 }
 
 /// Number of distinct mouse buttons kanata can synthesize.
@@ -1362,8 +1363,10 @@ fn drop_if_sink_disconnected(
     err: io::Error,
     key: OsCode,
     value: KeyValue,
+    output_suspended: &std::sync::atomic::AtomicBool,
 ) -> Result<(), io::Error> {
     if err.kind() == io::ErrorKind::NotConnected {
+        output_suspended.store(true, std::sync::atomic::Ordering::Relaxed);
         log::warn!("dropping {key:?} {value:?}: output backend unavailable (will recover)");
         Ok(())
     } else {
@@ -1384,6 +1387,7 @@ impl KbdOut {
             held_buttons: 0,
             use_mouse_wheel_hid: std::cell::Cell::new(false),
             wheel_notches: WheelNotches::default(),
+            output_suspended: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -1431,6 +1435,29 @@ impl KbdOut {
         is_sink_ready()
     }
 
+    pub fn output_suspended(&self) -> bool {
+        self.output_suspended
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub fn suspend_output(&self, reason: &str) {
+        if !self
+            .output_suspended
+            .swap(true, std::sync::atomic::Ordering::Relaxed)
+        {
+            log::warn!("output backend suspended: {reason}");
+        }
+    }
+
+    pub fn resume_output(&self, reason: &str) {
+        if self
+            .output_suspended
+            .swap(false, std::sync::atomic::Ordering::Relaxed)
+        {
+            log::info!("output backend resumed: {reason}");
+        }
+    }
+
     pub fn wait_until_ready(&self, timeout: Option<Duration>) -> bool {
         let start = Instant::now();
         let mut attempt = 0u32;
@@ -1473,7 +1500,7 @@ impl KbdOut {
                     self.record_output_transition_after_write(key, value);
                     Ok(())
                 }
-                Err(e) => drop_if_sink_disconnected(e, key, value),
+                Err(e) => drop_if_sink_disconnected(e, key, value, &self.output_suspended),
             }
         } else {
             log::debug!("couldn't write unrecognized {key:?}");
@@ -1489,7 +1516,7 @@ impl KbdOut {
         if let Ok(event) = InputEvent::try_from(KeyEvent::new(key, value)) {
             match self.write(event) {
                 Ok(()) => Ok(()),
-                Err(e) => drop_if_sink_disconnected(e, key, value),
+                Err(e) => drop_if_sink_disconnected(e, key, value, &self.output_suspended),
             }
         } else {
             log::debug!("couldn't write unrecognized OsCode {code}");
