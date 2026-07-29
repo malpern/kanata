@@ -76,7 +76,7 @@ gilrs = { version = "0.11.2", default-features = false, features = ["xinput"] }
 arboard = { version = "3.4", features = ["wayland-data-control"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-karabiner-driverkit = "0.4.0"
+karabiner-driverkit = { git = "https://github.com/malpern/driverkit.git", rev = "9fcaf6fe5af0059466afcd4d6c9713fd10c0216c" }
 objc = "0.2.7"
 core-graphics = "0.25.0"
 open = { version = "5", optional = true }
