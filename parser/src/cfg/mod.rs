@@ -288,6 +288,8 @@ impl KanataLayout {
 }
 
 pub struct Cfg {
+    /// Physical inputs explicitly declared by defsrc, before unmapped-key expansion.
+    pub source_keys: MappedKeys,
     /// The list of keys that kanata should be processing. Keys that are missing from `mapped_keys`
     /// that are received from the OS input mechanism will be forwarded to OS output mechanism
     /// without going through kanata's processing.
@@ -408,6 +410,7 @@ fn populate_cfg_with_icfg(icfg: IntermediateCfg, s: ParserState) -> Cfg {
     Cfg {
         options: icfg.options,
         mapped_keys: icfg.mapped_keys,
+        source_keys: icfg.source_keys,
         layer_info: icfg.layer_info,
         key_outputs,
         emits_mouse_buttons,
@@ -424,6 +427,7 @@ fn populate_cfg_with_icfg(icfg: IntermediateCfg, s: ParserState) -> Cfg {
 
 #[derive(Debug)]
 pub struct IntermediateCfg {
+    pub source_keys: MappedKeys,
     pub options: CfgOptions,
     pub mapped_keys: MappedKeys,
     pub layer_info: Vec<LayerInfo>,
@@ -660,6 +664,10 @@ pub fn parse_cfg_raw_string(
         )
     }
     let (mut mapped_keys, mapping_order) = parse_defsrc(src_expr, &cfg)?;
+    let source_keys = mapping_order
+        .iter()
+        .map(|key| OsCode::try_from(*key).expect("parsed defsrc key"))
+        .collect();
 
     if let Some(spanned) = spanned_root_exprs
         .iter()
@@ -1084,6 +1092,7 @@ pub fn parse_cfg_raw_string(
 
     let klayers = unsafe { KanataLayers::new(layers, s.a.clone()) };
     Ok(IntermediateCfg {
+        source_keys,
         options: cfg,
         mapped_keys,
         layer_info,
