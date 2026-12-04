@@ -33,7 +33,7 @@ fn init_log() {
             LevelFilter::Off,
             log_cfg.build(),
             TerminalMode::Stderr,
-            ColorChoice::AlwaysAnsi,
+            ColorChoice::Auto,
         )])
         .expect("logger can init");
     });
@@ -54,6 +54,20 @@ mod parse_samples {
             Err(poisoned) => poisoned.into_inner(),
         };
         new_from_file(&std::path::PathBuf::from("./cfg_samples/simple.kbd")).unwrap();
+    }
+
+    #[test]
+    fn parse_gamepad() {
+        init_log();
+        let _lk = match CFG_PARSE_LOCK.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let cfg = new_from_file(&std::path::PathBuf::from("./cfg_samples/gamepad.kbd")).unwrap();
+        // The sample is the documentation's worked example, so it should
+        // exercise the declaration rather than merely parse.
+        let gamepad = cfg.gamepad.expect("the sample declares a controller");
+        assert!(gamepad.drives_motion());
     }
 
     #[test]

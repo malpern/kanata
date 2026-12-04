@@ -56,6 +56,8 @@ mod custom_tap_hold;
 use custom_tap_hold::*;
 mod defcfg;
 pub use defcfg::*;
+mod defgamepad;
+pub use defgamepad::*;
 mod definputdevices;
 pub use definputdevices::*;
 mod defhands;
@@ -114,6 +116,8 @@ pub mod sexpr;
 use sexpr::*;
 mod str_ext;
 pub use str_ext::*;
+mod suppress_keys;
+use suppress_keys::*;
 mod switch;
 pub use switch::*;
 mod tap_dance;
@@ -293,6 +297,13 @@ pub struct Cfg {
     /// The potential outputs for a physical key position. The intention behind this is for sending
     /// key repeats.
     pub key_outputs: KeyOutputs,
+    /// Whether the config ever *outputs* a mouse button (`mlft`/`mrgt`/`mmid`/`mbck`/`mfwd` or
+    /// their `-tap` forms), anywhere — including inside nested actions, virtual keys, macros,
+    /// aliases and the on-load action. Tracked while parsing (see `mouse_button`) rather than by
+    /// walking the layout, so it does not depend on where the action ends up. macOS uses this to
+    /// gate installing the mouse event tap so configs that never emit mouse buttons do not request
+    /// extra permissions.
+    pub emits_mouse_buttons: bool,
     /// Layer info used for printing to the logs.
     pub layer_info: Vec<LayerInfo>,
     /// Configuration items in `defcfg`.
@@ -307,10 +318,14 @@ pub struct Cfg {
     pub fake_keys: HashMap<String, usize>,
     /// The maximum value of switch's key-timing item in the configuration.
     pub max_key_timing_check: u16,
-    /// Zipchord-like configuration.
-    pub zippy: Option<(ZchPossibleChords, ZchConfig)>,
+    /// Zipchord-like configurations: `defzippy` at index 0, then one per
+    /// `zippy-change-config` action, which stores its index. Empty without `defzippy`.
+    pub zippy_configs: Vec<(Arc<ZchPossibleChords>, ZchConfig)>,
     /// Input device ID mappings from `definputdevices`.
     pub input_devices: Option<Vec<(std::num::NonZeroU8, InputDeviceMatcher)>>,
+    /// Gamepad config declared by `defgamepad`. `None` without one; mapped
+    /// `pad-*` input requires a declaration, even an empty one.
+    pub gamepad: Option<crate::gamepad::GamepadConfig>,
 }
 
 /// Parse a new configuration from a file.
@@ -359,6 +374,10 @@ fn parse_cfg(p: &Path) -> MResult<Cfg> {
 fn populate_cfg_with_icfg(icfg: IntermediateCfg, s: ParserState) -> Cfg {
     let (layers, allocations) = icfg.klayers.get();
     let key_outputs = create_key_outputs(&layers, &icfg.overrides, &icfg.chords_v2);
+    // Tracked while parsing mouse-button actions (mlft/mrgt/… and their -tap
+    // forms), so it covers those actions wherever they end up — layers, virtual
+    // keys, macros, aliases, the on-load action — without walking the layout.
+    let emits_mouse_buttons = s.emits_mouse_buttons.get();
     let max_key_timing_check = std::cmp::max(
         s.max_key_timing_check.get(),
         icfg.options.tap_hold_require_prior_idle,
@@ -394,13 +413,15 @@ fn populate_cfg_with_icfg(icfg: IntermediateCfg, s: ParserState) -> Cfg {
         source_keys: icfg.source_keys,
         layer_info: icfg.layer_info,
         key_outputs,
+        emits_mouse_buttons,
         layout,
         sequences: icfg.sequences,
         overrides: icfg.overrides,
         fake_keys,
         max_key_timing_check,
-        zippy: icfg.zippy,
+        zippy_configs: icfg.zippy_configs,
         input_devices: s.input_devices,
+        gamepad: s.gamepad,
     }
 }
 
@@ -415,7 +436,7 @@ pub struct IntermediateCfg {
     pub overrides: Overrides,
     pub chords_v2: Option<ChordsV2<'static, KanataCustom>>,
     pub start_action: Option<&'static KanataAction>,
-    pub zippy: Option<(ZchPossibleChords, ZchConfig)>,
+    pub zippy_configs: Vec<(Arc<ZchPossibleChords>, ZchConfig)>,
 }
 
 // A snapshot of enviroment variables, or an error message with an explanation
@@ -642,21 +663,14 @@ pub fn parse_cfg_raw_string(
             "Exactly one defsrc is allowed, found more. Delete the extras."
         )
     }
-    let (mut mapped_keys, mapping_order, _mouse_in_defsrc) = parse_defsrc(src_expr, &cfg)?;
-    let source_keys = mapping_order.iter().map(|key| OsCode::try_from(*key).expect("parsed defsrc key")).collect();
-    #[cfg(any(target_os = "linux", target_os = "android", target_os = "unknown"))]
-    if cfg.linux_opts.linux_device_detect_mode.is_none() {
-        cfg.linux_opts.linux_device_detect_mode = Some(match _mouse_in_defsrc {
-            MouseInDefsrc::MouseUsed => DeviceDetectMode::Any,
-            MouseInDefsrc::NoMouse => DeviceDetectMode::KeyboardMice,
-        });
-    }
-
-    let input_devices = root_exprs
+    let (mut mapped_keys, mapping_order) = parse_defsrc(src_expr, &cfg)?;
+    // Controller inputs in defsrc have positions past the OS key codes; they are
+    // not keys a host can see, so they are left out.
+    let source_keys = mapping_order
         .iter()
-        .find(gen_first_atom_filter("definputdevices"))
-        .map(|expr| parse_definputdevices(expr))
-        .transpose()?;
+        .filter_map(|key| OsCode::try_from(*key).ok())
+        .collect();
+
     if let Some(spanned) = spanned_root_exprs
         .iter()
         .filter(gen_first_atom_filter_spanned("definputdevices"))
@@ -673,6 +687,33 @@ pub fn parse_cfg_raw_string(
         .filter(gen_first_atom_filter("defvar"))
         .collect::<Vec<_>>();
     let vars = parse_vars(&var_exprs, &mut lsp_hints)?;
+
+    // Parsed after defvar so that device IDs can be written as variables, which is what the
+    // configuration guide recommends.
+    let input_devices = root_exprs
+        .iter()
+        .find(gen_first_atom_filter("definputdevices"))
+        .map(|expr| parse_definputdevices(expr, &vars))
+        .transpose()?;
+
+    if let Some(spanned) = spanned_root_exprs
+        .iter()
+        .filter(gen_first_atom_filter_spanned("defgamepad"))
+        .nth(1)
+    {
+        bail_span!(
+            spanned,
+            "Only one defgamepad is allowed, found more. Delete the extras."
+        )
+    }
+    // Parsed after defvar so thresholds can be written as variables, and after
+    // definputdevices so a (device N) reference can be checked against a real
+    // declaration rather than failing at runtime with no controller attached.
+    let gamepad = root_exprs
+        .iter()
+        .find(gen_first_atom_filter("defgamepad"))
+        .map(|expr| parse_defgamepad(expr, &vars))
+        .transpose()?;
 
     let deflayer_labels = [DEFLAYER, DEFLAYER_MAPPED];
     let deflayer_filter = |exprs: &&Vec<SExpr>| -> bool {
@@ -783,6 +824,7 @@ pub fn parse_cfg_raw_string(
         vars,
         max_key_timing_check: Cell::new(cfg.rapid_event_delay),
         input_devices,
+        gamepad,
         ..Default::default()
     };
 
@@ -848,6 +890,38 @@ pub fn parse_cfg_raw_string(
     }
 
     let mut klayers = parse_layers(s, &mut mapped_keys, &cfg)?;
+
+    // Runs after parse_layers so that deflayermap pairs, not only defsrc, are
+    // seen here. The controller backend spawns a thread and opens controller
+    // devices, as it starts only for an explicit `defgamepad`, even when empty
+    if s.gamepad.is_none() && mapped_keys.iter().any(|code| code.is_gamepad_code()) {
+        bail!(
+            "A pad-* input is defined in defsrc or deflayermap without a defgamepad entry.\n\
+             You must declare a defgamepad entry to enable the background processing of \
+             gamepad inputs,\n\
+             then restart Kanata."
+        );
+    }
+    // Validate defaults too: the default is a four-way d-pad and nothing else.
+    validate_gamepad(
+        &s.gamepad.unwrap_or_default(),
+        s.input_devices.as_deref(),
+        &mapped_keys,
+    )?;
+
+    // Auto-derive the Linux device-detect mode AFTER parse_layers, because deflayermap pairs
+    // (not only defsrc) can introduce mouse OsCodes into mapped_keys (issue #2096). Deriving
+    // from the final mapped_keys set ensures mouse devices are grabbed whenever any mouse key
+    // is mapped, regardless of whether it was named in defsrc or deflayermap.
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "unknown"))]
+    if cfg.linux_opts.linux_device_detect_mode.is_none() {
+        cfg.linux_opts.linux_device_detect_mode =
+            Some(if mapped_keys.iter().any(|k| k.is_mouse_code()) {
+                DeviceDetectMode::Any
+            } else {
+                DeviceDetectMode::KeyboardMice
+            });
+    }
 
     resolve_chord_groups(&mut klayers, s)?;
     let layers = s.a.bref_slice(klayers);
@@ -967,24 +1041,24 @@ pub fn parse_cfg_raw_string(
         .iter()
         .filter(defzippy_filter)
         .collect::<Vec<_>>();
-    let zippy = match zippy_exprs.len() {
-        0 => None,
-        1 => {
-            let zippy = parse_zippy(zippy_exprs[0], s, file_content_provider)?;
-            Some(zippy)
-        }
-        _ => {
-            let spanned = spanned_root_exprs
-                .iter()
-                .filter(defzippy_spanned_filter)
-                .nth(1)
-                .expect("> 2 overrides");
-            bail_span!(
-                spanned,
-                "Only one defzippy allowed, found more.\nDelete the extras."
-            )
-        }
-    };
+    let mut zippy_dicts = ZchDictionaries::default();
+    if zippy_exprs.len() > 1 {
+        let spanned = spanned_root_exprs
+            .iter()
+            .filter(defzippy_spanned_filter)
+            .nth(1)
+            .expect("> 2 overrides");
+        bail_span!(
+            spanned,
+            "Only one defzippy allowed, found more.\nDelete the extras."
+        )
+    }
+    let zippy_configs = parse_zippy_configs(
+        zippy_exprs.first().map(|exprs| &exprs[..]),
+        s,
+        file_content_provider,
+        &mut zippy_dicts,
+    )?;
 
     #[cfg(feature = "lsp")]
     LSP_VARIABLE_REFERENCES.with_borrow_mut(|refs| {
@@ -1029,7 +1103,7 @@ pub fn parse_cfg_raw_string(
         overrides,
         chords_v2,
         start_action,
-        zippy,
+        zippy_configs,
     })
 }
 
@@ -1070,6 +1144,7 @@ fn error_on_unknown_top_level_atoms(exprs: &[Spanned<Vec<SExpr>>]) -> Result<()>
                 | "defseq"
                 | "defhands"
                 | "definputdevices"
+                | "defgamepad"
                 | "defrepeat" => Ok(()),
                 _ => err_span!(expr, "Found unknown configuration item"),
             })
@@ -1151,12 +1226,6 @@ fn check_first_expr<'a>(
     Ok(exprs)
 }
 
-#[derive(Debug, Copy, Clone)]
-enum MouseInDefsrc {
-    MouseUsed,
-    NoMouse,
-}
-
 type Aliases = HashMap<String, &'static KanataAction>;
 
 #[derive(Debug, Clone)]
@@ -1195,9 +1264,17 @@ pub struct ParserState {
     block_unmapped_keys: bool,
     max_key_timing_check: Cell<u16>,
     multi_action_nest_count: Cell<u16>,
+    /// Set while parsing whenever a mouse-button output action (`mlft`/`mrgt`/
+    /// `mmid`/`mfwd`/`mbck`) is constructed, wherever it ends up — a layer, a
+    /// virtual key, a macro, an alias, or the on-load action. macOS reads this
+    /// (via `Cfg::emits_mouse_buttons`) to gate installing the mouse event tap.
+    emits_mouse_buttons: Cell<bool>,
     input_devices: Option<Vec<(std::num::NonZeroU8, InputDeviceMatcher)>>,
+    gamepad: Option<crate::gamepad::GamepadConfig>,
     pctx: ParserContext,
     pub lsp_hints: RefCell<LspHints>,
+    /// Exprs of each `zippy-change-config` action; parsed once `defzippy` is known.
+    zippy_change_configs: RefCell<Option<Vec<Vec<SExpr>>>>,
     hand_map: Option<&'static custom_tap_hold::HandMap>,
     a: Arc<Allocations>,
 }
@@ -1228,8 +1305,11 @@ impl Default for ParserState {
             block_unmapped_keys: default_cfg.block_unmapped_keys,
             max_key_timing_check: Cell::new(0),
             multi_action_nest_count: Cell::new(0),
+            emits_mouse_buttons: Cell::new(false),
             input_devices: None,
+            gamepad: None,
             lsp_hints: Default::default(),
+            zippy_change_configs: RefCell::new(Some(vec![])),
             hand_map: None,
             a: unsafe { Allocations::new() },
             pctx: ParserContext::default(),
@@ -1392,6 +1472,16 @@ fn custom(ca: CustomAction, a: &Allocations) -> Result<&'static KanataAction> {
     Ok(a.sref(Action::Custom(a.sref(ca))))
 }
 
+/// Like [`custom`], but also records that this config outputs a mouse button so
+/// macOS can gate the mouse event tap on actual usage. Used for both the direct
+/// button actions (`mlft`…) and the tap variants (`mltp`…); because every
+/// mouse-button action is constructed here, the flag is set regardless of where
+/// the action ends up (layer, virtual key, macro, alias, on-load action).
+fn mouse_button(ca: CustomAction, s: &ParserState) -> Result<&'static KanataAction> {
+    s.emits_mouse_buttons.set(true);
+    custom(ca, &s.a)
+}
+
 /// Parse a `kanata_keyberon::action::Action` from a string.
 fn parse_action_atom(ac_span: &Spanned<String>, s: &ParserState) -> Result<&'static KanataAction> {
     let ac = &*ac_span.t;
@@ -1425,16 +1515,18 @@ fn parse_action_atom(ac_span: &Spanned<String>, s: &ParserState) -> Result<&'sta
             );
         }
         "scnl" => return custom(CustomAction::SequenceCancel, &s.a),
-        "mlft" | "mouseleft" => return custom(CustomAction::Mouse(Btn::Left), &s.a),
-        "mrgt" | "mouseright" => return custom(CustomAction::Mouse(Btn::Right), &s.a),
-        "mmid" | "mousemid" => return custom(CustomAction::Mouse(Btn::Mid), &s.a),
-        "mfwd" | "mouseforward" => return custom(CustomAction::Mouse(Btn::Forward), &s.a),
-        "mbck" | "mousebackward" => return custom(CustomAction::Mouse(Btn::Backward), &s.a),
-        "mltp" | "mousetapleft" => return custom(CustomAction::MouseTap(Btn::Left), &s.a),
-        "mrtp" | "mousetapright" => return custom(CustomAction::MouseTap(Btn::Right), &s.a),
-        "mmtp" | "mousetapmid" => return custom(CustomAction::MouseTap(Btn::Mid), &s.a),
-        "mftp" | "mousetapforward" => return custom(CustomAction::MouseTap(Btn::Forward), &s.a),
-        "mbtp" | "mousetapbackward" => return custom(CustomAction::MouseTap(Btn::Backward), &s.a),
+        "mlft" | "mouseleft" => return mouse_button(CustomAction::Mouse(Btn::Left), s),
+        "mrgt" | "mouseright" => return mouse_button(CustomAction::Mouse(Btn::Right), s),
+        "mmid" | "mousemid" => return mouse_button(CustomAction::Mouse(Btn::Mid), s),
+        "mfwd" | "mouseforward" => return mouse_button(CustomAction::Mouse(Btn::Forward), s),
+        "mbck" | "mousebackward" => return mouse_button(CustomAction::Mouse(Btn::Backward), s),
+        "mltp" | "mousetapleft" => return mouse_button(CustomAction::MouseTap(Btn::Left), s),
+        "mrtp" | "mousetapright" => return mouse_button(CustomAction::MouseTap(Btn::Right), s),
+        "mmtp" | "mousetapmid" => return mouse_button(CustomAction::MouseTap(Btn::Mid), s),
+        "mftp" | "mousetapforward" => return mouse_button(CustomAction::MouseTap(Btn::Forward), s),
+        "mbtp" | "mousetapbackward" => {
+            return mouse_button(CustomAction::MouseTap(Btn::Backward), s);
+        }
         "mwu" | "mousewheelup" => {
             return custom(
                 CustomAction::MWheelNotch {
@@ -1467,6 +1559,9 @@ fn parse_action_atom(ac_span: &Spanned<String>, s: &ParserState) -> Result<&'sta
                 &s.a,
             );
         }
+        "release-all-virtualkeys" | "release-all-vkeys" => {
+            return custom(CustomAction::FakeKeyReleaseAll, &s.a);
+        }
         "rpt" | "repeat" | "rpt-key" => return custom(CustomAction::Repeat, &s.a),
         "rpt-any" => return Ok(s.a.sref(Action::Repeat)),
         "dynamic-macro-record-stop" => {
@@ -1488,6 +1583,11 @@ fn parse_action_atom(ac_span: &Spanned<String>, s: &ParserState) -> Result<&'sta
         _ => {}
     };
     if let Some(oscode) = str_to_oscode(ac) {
+        // Same rule as mvmt: a controller control names a physical input on a
+        // pad, and no OS can be asked to emit one.
+        if oscode.is_gamepad_code() {
+            bail_span!(ac_span, "{ac} can only be used as an input")
+        }
         if matches!(ac, "comp" | "cmp") {
             log::warn!(
                 "comp/cmp/cmps is not actually a compose key even though its correpsonding code is KEY_COMPOSE. Its actual functionality is context menu which somewhat behaves like right-click.\nTo remove this warning, replace this usage with an equivalent key name such as: menu"
@@ -1521,10 +1621,17 @@ fn parse_action_atom(ac_span: &Spanned<String>, s: &ParserState) -> Result<&'sta
     }
     if let Some(unisym) = ac.strip_prefix('🔣') {
         // TODO: when unicode accepts multiple chars, change this to feed the whole string, not just the first char
-        return custom(
-            CustomAction::Unicode(unisym.chars().next().expect("1 char")),
-            &s.a,
-        );
+        let unicode_char = match unisym.chars().next() {
+            Some(c) => c,
+            // A bare 🔣 atom (SYM prefix with no character following) is normally
+            // caught earlier by the `is_list_action` guard; this defends against a
+            // latent panic if that guard ever stops covering the bare prefix.
+            None => bail_span!(
+                ac_span,
+                "🔣 expects exactly one unicode character to follow it, but none was given. Example: 🔣a"
+            ),
+        };
+        return custom(CustomAction::Unicode(unicode_char), &s.a);
     }
     // Parse a sequence like `C-S-v` or `C-A-del`
     let (mut keys, unparsed_str) = parse_mod_prefix(ac)?;
@@ -1544,6 +1651,9 @@ fn parse_action_atom(ac_span: &Spanned<String>, s: &ParserState) -> Result<&'sta
     );
     if keys.contains(&KEY_OVERLAP) {
         bail!("O- is only valid in sequences for lists of keys");
+    }
+    if OsCode::from(keys[keys.len() - 1]).is_gamepad_code() {
+        bail_span!(ac_span, "{unparsed_str} can only be used as an input")
     }
     Ok(s.a.sref(Action::MultipleKeyCodes(s.a.sref(s.a.sref_vec(keys)))))
 }
@@ -1652,6 +1762,7 @@ fn parse_action_list(ac: &[SExpr], s: &ParserState) -> Result<&'static KanataAct
         MWHEEL_ACCEL_DOWN => parse_mwheel_accel(&ac[1..], MWheelDirection::Down, s),
         MWHEEL_ACCEL_LEFT => parse_mwheel_accel(&ac[1..], MWheelDirection::Left, s),
         MWHEEL_ACCEL_RIGHT => parse_mwheel_accel(&ac[1..], MWheelDirection::Right, s),
+        MOUSEWHEEL_SPEED => parse_mousewheel_speed(&ac[1..], s),
         MOVEMOUSE_UP | MOVEMOUSE_UP_A => parse_move_mouse(&ac[1..], MoveDirection::Up, s),
         MOVEMOUSE_DOWN | MOVEMOUSE_DOWN_A => parse_move_mouse(&ac[1..], MoveDirection::Down, s),
         MOVEMOUSE_LEFT | MOVEMOUSE_LEFT_A => parse_move_mouse(&ac[1..], MoveDirection::Left, s),
@@ -1696,6 +1807,7 @@ fn parse_action_list(ac: &[SExpr], s: &ParserState) -> Result<&'static KanataAct
         SEQUENCE_NOERASE => parse_sequence_noerase(&ac[1..], s),
         UNMOD => parse_unmod(UNMOD, &ac[1..], s),
         UNSHIFT | UNSHIFT_A => parse_unmod(UNSHIFT, &ac[1..], s),
+        SUPPRESS_KEYS => parse_suppress_keys(&ac[1..], s),
         LIVE_RELOAD_NUM => parse_live_reload_num(&ac[1..], s),
         LIVE_RELOAD_FILE => parse_live_reload_file(&ac[1..], s),
         CLIPBOARD_SET => parse_clipboard_set(&ac[1..], s),
@@ -1705,6 +1817,7 @@ fn parse_action_list(ac: &[SExpr], s: &ParserState) -> Result<&'static KanataAct
         CLIPBOARD_SAVE_SET => parse_clipboard_save_set(&ac[1..], s),
         CLIPBOARD_SAVE_CMD_SET => parse_cmd(&ac[1..], s, CmdType::ClipboardSaveSet),
         CLIPBOARD_SAVE_SWAP => parse_clipboard_save_swap(&ac[1..], s),
+        ZIPPY_CHANGE_CONFIG => parse_zippy_change_config(ac, s),
         _ => unreachable!(),
     }
 }

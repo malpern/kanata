@@ -60,7 +60,7 @@ mod cli {
             log_lvl,
             log_cfg.build(),
             TerminalMode::Mixed,
-            ColorChoice::AlwaysAnsi,
+            ColorChoice::Auto,
         )])
         .expect("logger can init");
 
@@ -228,6 +228,11 @@ mod cli {
 
         Kanata::start_processing_loop(kanata_arc.clone(), rx, ntx, args.nodelay);
 
+        // Started after the processing loop so the first controller event has
+        // somewhere to go, and before the keyboard event loop, which does not
+        // return.
+        Kanata::start_gamepad_handling_if_configured(&kanata_arc, tx.clone());
+
         if let (Some(server), Some(nrx)) = (server, nrx) {
             #[allow(clippy::unit_arg)]
             Kanata::start_notification_loop(nrx, server.connections);
@@ -250,6 +255,10 @@ mod cli {
 #[cfg(not(feature = "gui"))]
 pub fn main() -> Result<()> {
     let args = Args::parse();
+    #[cfg(feature = "tcp_server")]
+    if let Some(main_lib::args::Command::Msg(msg_args)) = args.command {
+        return main_lib::msg::run(msg_args);
+    }
     let no_wait = args.no_wait;
     let ret = cli::main_impl();
     if let Err(ref e) = ret {

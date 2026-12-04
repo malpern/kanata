@@ -22,7 +22,89 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::time::Duration;
 
 #[cfg(feature = "tcp_server")]
-pub type Connections = Arc<Mutex<HashMap<String, ClientStream>>>;
+const LAYER_CHANGE_SUBSCRIPTION: u16 = 1 << 0;
+#[cfg(feature = "tcp_server")]
+const HOLD_ACTIVATED_SUBSCRIPTION: u16 = 1 << 1;
+#[cfg(feature = "tcp_server")]
+const TAP_ACTIVATED_SUBSCRIPTION: u16 = 1 << 2;
+#[cfg(feature = "tcp_server")]
+const MESSAGE_PUSH_SUBSCRIPTION: u16 = 1 << 3;
+#[cfg(feature = "tcp_server")]
+const CONFIG_FILE_RELOAD_SUBSCRIPTION: u16 = 1 << 4;
+#[cfg(feature = "tcp_server")]
+const KEY_INPUT_SUBSCRIPTION: u16 = 1 << 5;
+#[cfg(feature = "tcp_server")]
+const CHORD_RESOLVED_SUBSCRIPTION: u16 = 1 << 6;
+#[cfg(feature = "tcp_server")]
+const TAP_DANCE_RESOLVED_SUBSCRIPTION: u16 = 1 << 7;
+#[cfg(feature = "tcp_server")]
+const INPUT_GRAB_SUBSCRIPTION: u16 = 1 << 8;
+#[cfg(feature = "tcp_server")]
+const DEFAULT_SUBSCRIPTIONS: u16 = LAYER_CHANGE_SUBSCRIPTION
+    | MESSAGE_PUSH_SUBSCRIPTION
+    | CONFIG_FILE_RELOAD_SUBSCRIPTION
+    | INPUT_GRAB_SUBSCRIPTION;
+
+/// A client's notification stream and the events it subscribed to.
+#[cfg(feature = "tcp_server")]
+pub struct Connection {
+    pub stream: ClientStream,
+    subscriptions: u16,
+}
+
+#[cfg(feature = "tcp_server")]
+impl Connection {
+    fn new(stream: ClientStream) -> Self {
+        Self {
+            stream,
+            subscriptions: DEFAULT_SUBSCRIPTIONS,
+        }
+    }
+
+    fn set_subscriptions(&mut self, options: &[String]) -> Result<(), String> {
+        let mut subscriptions = 0;
+        for option in options {
+            subscriptions |= match option.as_str() {
+                LAYER_CHANGE => LAYER_CHANGE_SUBSCRIPTION,
+                HOLD_ACTIVATED => HOLD_ACTIVATED_SUBSCRIPTION,
+                TAP_ACTIVATED => TAP_ACTIVATED_SUBSCRIPTION,
+                MESSAGE_PUSH => MESSAGE_PUSH_SUBSCRIPTION,
+                CONFIG_FILE_RELOAD => CONFIG_FILE_RELOAD_SUBSCRIPTION,
+                KEY_INPUT => KEY_INPUT_SUBSCRIPTION,
+                CHORD_RESOLVED => CHORD_RESOLVED_SUBSCRIPTION,
+                TAP_DANCE_RESOLVED => TAP_DANCE_RESOLVED_SUBSCRIPTION,
+                INPUT_GRAB => INPUT_GRAB_SUBSCRIPTION,
+                _ => {
+                    return Err(format!(
+                        "unknown subscription option {option:?}; valid options: {}",
+                        VALID_SUBSCRIBE_OPTIONS.join(", ")
+                    ));
+                }
+            };
+        }
+        self.subscriptions = subscriptions;
+        Ok(())
+    }
+
+    pub fn is_subscribed_to(&self, message: &ServerMessage) -> bool {
+        let subscription = match message {
+            ServerMessage::LayerChange { .. } => LAYER_CHANGE_SUBSCRIPTION,
+            ServerMessage::HoldActivated { .. } => HOLD_ACTIVATED_SUBSCRIPTION,
+            ServerMessage::TapActivated { .. } => TAP_ACTIVATED_SUBSCRIPTION,
+            ServerMessage::MessagePush { .. } => MESSAGE_PUSH_SUBSCRIPTION,
+            ServerMessage::ConfigFileReload { .. } => CONFIG_FILE_RELOAD_SUBSCRIPTION,
+            ServerMessage::KeyInput { .. } => KEY_INPUT_SUBSCRIPTION,
+            ServerMessage::ChordResolved { .. } => CHORD_RESOLVED_SUBSCRIPTION,
+            ServerMessage::TapDanceResolved { .. } => TAP_DANCE_RESOLVED_SUBSCRIPTION,
+            ServerMessage::InputGrab { .. } => INPUT_GRAB_SUBSCRIPTION,
+            _ => return false,
+        };
+        self.subscriptions & subscription != 0
+    }
+}
+
+#[cfg(feature = "tcp_server")]
+pub type Connections = Arc<Mutex<HashMap<String, Connection>>>;
 
 #[cfg(not(feature = "tcp_server"))]
 pub type Connections = ();
@@ -345,7 +427,7 @@ impl ControlHandle {
         self.connections.lock().retain(|id, client| {
             let control = id.starts_with(UNIX_CLIENT_PREFIX);
             if control {
-                client.shutdown();
+                client.stream.shutdown();
             }
             !control
         });
@@ -387,6 +469,7 @@ fn to_action(val: FakeKeyActionMessage) -> FakeKeyAction {
 /// Handles reload commands with optional wait/timeout for completion confirmation.
 /// Returns false if the connection should be closed, true otherwise.
 #[cfg(feature = "tcp_server")]
+#[allow(clippy::too_many_arguments)]
 fn handle_reload_with_wait(
     reload_cmd: ClientMessage,
     wait: Option<bool>,
@@ -395,6 +478,7 @@ fn handle_reload_with_wait(
     kanata: &Arc<Mutex<Kanata>>,
     connections: &Connections,
     addr: &str,
+    wakeup_channel: &Sender<KeyEvent>,
 ) -> bool {
     let (response, reload_ok) = match kanata.lock().handle_client_command(reload_cmd) {
         Ok(_) => (ServerResponse::Ok, true),
@@ -411,6 +495,12 @@ fn handle_reload_with_wait(
 
     // If wait flag is set and reload succeeded, poll for completion
     if reload_ok && wait.unwrap_or(false) {
+        // The processing loop may be blocked waiting for input and only does
+        // the reload once woken up, so wake it now instead of after the wait.
+        use kanata_parser::keys::*;
+        wakeup_channel
+            .send(KeyEvent::new(OsCode::KEY_RESERVED, KeyValue::WakeUp))
+            .expect("write key event");
         let timeout_ms = timeout_ms.unwrap_or(5000);
         let start = std::time::Instant::now();
         let timeout_duration = std::time::Duration::from_millis(timeout_ms);
@@ -473,17 +563,9 @@ impl TcpServer {
         self
     }
 
-    /// Binds `address` and serves it. Panics when the address is unavailable;
-    /// an embedder that must not panic binds itself and calls [`TcpServer::start_tcp`].
     #[cfg(feature = "tcp_server")]
     pub fn start(&mut self, kanata: Arc<Mutex<Kanata>>) {
         let listener = TcpListener::bind(self.address).expect("TCP server starts");
-        self.start_tcp(listener, kanata);
-    }
-
-    /// Serves an already-bound TCP listener.
-    #[cfg(feature = "tcp_server")]
-    pub fn start_tcp(&mut self, listener: TcpListener, kanata: Arc<Mutex<Kanata>>) {
         let connections = self.connections.clone();
         let wakeup_channel = self.wakeup_channel.clone();
         let policy = self.policy.clone();
@@ -624,7 +706,9 @@ fn accept_client(
             return;
         }
     };
-    connections.lock().insert(addr.clone(), notify);
+    connections
+        .lock()
+        .insert(addr.clone(), Connection::new(notify));
     let reader = serde_json::Deserializer::from_reader(read).into_iter::<ClientMessage>();
     log::info!("listening for incoming messages {addr}");
 
@@ -644,7 +728,7 @@ fn accept_client(
         );
         // However the client ended, it no longer receives notifications.
         if let Some(client) = connections.lock().remove(&addr) {
-            client.shutdown();
+            client.stream.shutdown();
         }
     });
 }
@@ -678,6 +762,36 @@ fn serve_commands(
                     continue;
                 }
                 match event {
+                    ClientMessage::Subscribe(options) => {
+                        let allow_keylogging = kanata.lock().allows_keylogging();
+                        let result = connections
+                            .lock()
+                            .get_mut(&addr)
+                            .ok_or_else(|| "connection was removed".to_string())
+                            .and_then(|connection| {
+                                if !allow_keylogging
+                                    && options
+                                        .iter()
+                                        .any(|s| subscribe_option_is_keylogging(s))
+                                {
+                                    return Err(format!(
+                                        "Subscribed with options {options:?} while danger-tcp-allow-keylogging is false.\n\
+                                         The kanata config must set the option to true to allow this subscribe command."
+                                    ));
+                                }
+                                connection.set_subscriptions(&options)
+                            });
+                        if let Err(msg) = result
+                            && !send_response(
+                                &mut stream,
+                                ServerResponse::Error { msg },
+                                connections,
+                                &addr,
+                            )
+                        {
+                            break;
+                        }
+                    }
                     ClientMessage::ChangeLayer { new } => {
                         kanata.lock().change_layer(new);
                     }
@@ -817,6 +931,7 @@ fn serve_commands(
                             "current-layer-info".to_string(),
                             "fake-key".to_string(),
                             "set-mouse".to_string(),
+                            "subscribe".to_string(),
                             "key-input".to_string(),
                             "input-grab".to_string(),
                         ];
@@ -850,6 +965,7 @@ fn serve_commands(
                             kanata,
                             connections,
                             &addr,
+                            wakeup_channel,
                         ) {
                             break;
                         }
@@ -864,6 +980,7 @@ fn serve_commands(
                             kanata,
                             connections,
                             &addr,
+                            wakeup_channel,
                         ) {
                             break;
                         }
@@ -878,6 +995,7 @@ fn serve_commands(
                             kanata,
                             connections,
                             &addr,
+                            wakeup_channel,
                         ) {
                             break;
                         }
@@ -900,6 +1018,7 @@ fn serve_commands(
                             kanata,
                             connections,
                             &addr,
+                            wakeup_channel,
                         ) {
                             break;
                         }
@@ -922,6 +1041,7 @@ fn serve_commands(
                             kanata,
                             connections,
                             &addr,
+                            wakeup_channel,
                         ) {
                             break;
                         }

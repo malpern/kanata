@@ -88,6 +88,7 @@ use kanata_keyberon::action::ReleasableState;
 use kanata_keyberon::key_code::*;
 use kanata_keyberon::layout::{CustomEvent, Event, Layout, State};
 
+use std::cell::RefCell;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time;
@@ -191,6 +192,10 @@ pub struct Kanata {
     /// tick. This must only be updated once per tick and must not be modified outside of the one
     /// procedure that updates it.
     pub prev_keys: Vec<KeyCode>,
+    /// Virtual keys queued for release by release-all-vkeys, in reverse order so that the next
+    /// one is popped from the back. One is released per tick, matching the rate at which the
+    /// layout processes inputs, so that many virtual keys do not overflow its input queue.
+    pub vkeys_to_release: Vec<u16>,
     /// Used for printing layer info to the info log when changing layers.
     pub layer_info: Vec<LayerInfo>,
     /// Used to track when a layer change occurs.
@@ -209,6 +214,32 @@ pub struct Kanata {
     pub move_mouse_state_horizontal: Option<MoveMouseState>,
     /// A list of mouse speed modifiers in percentages by which mouse travel distance is scaled.
     pub move_mouse_speed_modifiers: Vec<u16>,
+    /// A list of mouse wheel speed modifiers in percentages by which scroll distance is scaled.
+    pub mousewheel_speed_modifiers: Vec<u16>,
+    /// Gamepad config declared by `defgamepad`, kept for live reload. `None`
+    /// without one: mapped `pad-*` input requires a declaration, even an
+    /// empty one.
+    pub gamepad_config: Option<kanata_parser::gamepad::GamepadConfig>,
+    /// Handle on the controller backend. `None` until
+    /// `start_gamepad_handling_if_configured` runs, and permanently `None` for
+    /// configurations that never mention a controller, which is what keeps
+    /// kanata from opening controller devices it was not asked to touch.
+    pub gamepad: Option<crate::gamepad::GamepadHandle>,
+    /// Carries fractional pointer and scroll movement between ticks.
+    gamepad_accumulator: crate::gamepad::Accumulator,
+    /// Whether the last sample found a stick asking for continuous movement.
+    ///
+    /// Read by `is_idle`. A stick held at a deflection reports *nothing* — it
+    /// is already where the user put it — so without this the processing loop
+    /// would conclude it had nothing to do and block, and the pointer would
+    /// freeze mid-push until the controller happened to send another event.
+    /// The keyboard-driven mouse states are in `is_idle` for the same reason.
+    gamepad_moving: bool,
+    /// Whether a debounced controller threshold crossing is waiting to settle.
+    gamepad_debounce_pending: bool,
+    /// Reusable allocation for accumulating edge triggers during `tick` calls,
+    /// for later processing.
+    pub(crate) gamepad_triggered_edges: Vec<kanata_parser::gamepad::PadEdge>,
     /// The user configuration for backtracking to find valid sequences. See
     /// <../../docs/sequence-adding-chords-ideas.md> for more info.
     pub sequence_backtrack_modcancel: bool,
@@ -282,6 +313,8 @@ pub struct Kanata {
     intercept_kb_hwids_exclude: Option<Vec<[u8; HWID_ARR_SZ]>>,
     /// User configuration to do logging of layer changes or not.
     log_layer_changes: bool,
+    /// When `true`, `log_layer_changes` prints only the *name* of the layer to the log. When `false`, the entire layer definition is printed.
+    log_layer_changes_name_only: bool,
     /// Tracks the caps-word state. Is Some(...) if caps-word is active and None otherwise.
     pub caps_word: Option<CapsWordState>,
     /// Config items from `defcfg`.
@@ -326,6 +359,8 @@ pub struct Kanata {
     unmodded_mods: UnmodMods,
     /// Keys that should be unshifted. If non-empty, left+right shift keys should be cleared.
     unshifted_keys: Vec<KeyCode>,
+    /// Keys that are suppressed.
+    suppressed_keys: Vec<KeyCode>,
     /// Keep track of last pressed key for [`CustomAction::Repeat`].
     last_pressed_key: KeyCode,
     /// Names of fake keys mapped to their index in the fake keys row
@@ -334,6 +369,11 @@ pub struct Kanata {
     pub max_key_timing_check: u16,
     #[cfg(feature = "tcp_server")]
     tcp_server_address: Option<SocketAddrWrapper>,
+    #[cfg(feature = "tcp_server")]
+    danger_tcp_allow_keylogging: bool,
+    /// Set by an embedder that authenticates its own control clients; survives reloads.
+    #[cfg(feature = "tcp_server")]
+    host_allows_keylogging: bool,
     #[cfg(all(target_os = "windows", feature = "gui"))]
     /// Various GUI-related options.
     pub gui_opts: CfgOptionsGui,
@@ -344,6 +384,8 @@ pub struct Kanata {
     pub macro_on_press_cancel_duration: u32,
     /// Stores user's saved clipboard contents.
     pub saved_clipboard_content: SavedClipboardData,
+    #[cfg(feature = "zippychord")]
+    zippy_configs: Vec<(Arc<ZchPossibleChords>, ZchConfig)>,
     // if set, key taps of this code are sent whenever mouse movement events are passed through
     #[cfg(any(
         all(target_os = "windows", feature = "interception_driver"),
@@ -353,6 +395,12 @@ pub struct Kanata {
         target_os = "unknown"
     ))]
     pub(crate) mouse_movement_key: Arc<Mutex<Option<OsCode>>>,
+    /// Whether the loaded config outputs mouse buttons. Gates installing the
+    /// macOS mouse event tap (for drag-assist) so configs that never emit mouse
+    /// buttons do not request the extra Accessibility / Input Monitoring
+    /// permission. Shared with the tap's install gate and updated on reload.
+    #[cfg(target_os = "macos")]
+    pub(crate) emits_mouse_buttons: Arc<Mutex<bool>>,
     /// Time when kanata started (for uptime tracking)
     #[cfg(feature = "tcp_server")]
     start_time: web_time::Instant,
@@ -400,7 +448,7 @@ enum ReloadAction {
     ReloadFile(String),
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CalculatedMouseMove {
     pub direction: MoveDirection,
     pub distance: u16,
@@ -504,7 +552,8 @@ impl Kanata {
         *MAPPED_KEYS.lock() = cfg.mapped_keys;
         #[cfg(feature = "zippychord")]
         {
-            zch().zch_configure(cfg.zippy.unwrap_or_default());
+            *zch() = Default::default();
+            zch().zch_configure(cfg.zippy_configs.first().cloned().unwrap_or_default());
         }
 
         Ok(Self {
@@ -517,12 +566,20 @@ impl Kanata {
             layer_info: cfg.layer_info,
             cur_keys: Vec::new(),
             prev_keys: Vec::new(),
+            vkeys_to_release: Vec::new(),
             prev_layer: 0,
             scroll_state: None,
             hscroll_state: None,
             move_mouse_state_vertical: None,
             move_mouse_state_horizontal: None,
             move_mouse_speed_modifiers: Vec::new(),
+            mousewheel_speed_modifiers: Vec::new(),
+            gamepad_config: cfg.gamepad,
+            gamepad: None,
+            gamepad_accumulator: Default::default(),
+            gamepad_moving: false,
+            gamepad_debounce_pending: false,
+            gamepad_triggered_edges: Vec::new(),
             sequence_backtrack_modcancel: cfg.options.sequence_backtrack_modcancel,
             sequence_always_on: cfg.options.sequence_always_on,
             sequence_input_mode: cfg.options.sequence_input_mode,
@@ -572,6 +629,7 @@ impl Kanata {
             dynamic_macros: Default::default(),
             log_layer_changes: get_forced_log_layer_changes()
                 .unwrap_or(cfg.options.log_layer_changes),
+            log_layer_changes_name_only: cfg.options.log_layer_changes_name_only,
             caps_word: None,
             movemouse_smooth_diagonals: cfg.options.movemouse_smooth_diagonals,
             override_release_on_activation: cfg.options.override_release_on_activation,
@@ -597,12 +655,17 @@ impl Kanata {
             unmodded_keys: vec![],
             unmodded_mods: UnmodMods::empty(),
             unshifted_keys: vec![],
+            suppressed_keys: vec![],
             last_pressed_key: KeyCode::No,
             virtual_keys: cfg.fake_keys,
             max_key_timing_check: cfg.max_key_timing_check,
             input_devices: cfg.input_devices,
             #[cfg(feature = "tcp_server")]
             tcp_server_address: args.tcp_server_address.clone(),
+            #[cfg(feature = "tcp_server")]
+            danger_tcp_allow_keylogging: cfg.options.tcp_opts.danger_tcp_allow_keylogging,
+            #[cfg(feature = "tcp_server")]
+            host_allows_keylogging: false,
             #[cfg(all(target_os = "windows", feature = "gui"))]
             gui_opts: cfg.options.gui_opts,
             allow_hardware_repeat: if cfg.options.managed_repeat {
@@ -625,6 +688,8 @@ impl Kanata {
             },
             macro_on_press_cancel_duration: 0,
             saved_clipboard_content: Default::default(),
+            #[cfg(feature = "zippychord")]
+            zippy_configs: cfg.zippy_configs,
             #[cfg(any(
                 all(target_os = "windows", feature = "interception_driver"),
                 any(target_os = "linux", target_os = "android"),
@@ -632,6 +697,8 @@ impl Kanata {
                 target_os = "unknown"
             ))]
             mouse_movement_key: Arc::new(Mutex::new(cfg.options.mouse_movement_key)),
+            #[cfg(target_os = "macos")]
+            emits_mouse_buttons: Arc::new(Mutex::new(cfg.emits_mouse_buttons)),
             #[cfg(feature = "tcp_server")]
             start_time: web_time::Instant::now(),
             #[cfg(feature = "tcp_server")]
@@ -680,7 +747,8 @@ impl Kanata {
         *MAPPED_KEYS.lock() = cfg.mapped_keys;
         #[cfg(feature = "zippychord")]
         {
-            zch().zch_configure(cfg.zippy.unwrap_or_default());
+            *zch() = Default::default();
+            zch().zch_configure(cfg.zippy_configs.first().cloned().unwrap_or_default());
         }
 
         Ok(Self {
@@ -693,12 +761,20 @@ impl Kanata {
             layer_info: cfg.layer_info,
             cur_keys: Vec::new(),
             prev_keys: Vec::new(),
+            vkeys_to_release: Vec::new(),
             prev_layer: 0,
             scroll_state: None,
             hscroll_state: None,
             move_mouse_state_vertical: None,
             move_mouse_state_horizontal: None,
             move_mouse_speed_modifiers: Vec::new(),
+            mousewheel_speed_modifiers: Vec::new(),
+            gamepad_config: cfg.gamepad,
+            gamepad: None,
+            gamepad_accumulator: Default::default(),
+            gamepad_moving: false,
+            gamepad_debounce_pending: false,
+            gamepad_triggered_edges: Vec::new(),
             sequence_backtrack_modcancel: cfg.options.sequence_backtrack_modcancel,
             sequence_always_on: cfg.options.sequence_always_on,
             sequence_input_mode: cfg.options.sequence_input_mode,
@@ -748,6 +824,7 @@ impl Kanata {
             dynamic_macros: Default::default(),
             log_layer_changes: get_forced_log_layer_changes()
                 .unwrap_or(cfg.options.log_layer_changes),
+            log_layer_changes_name_only: cfg.options.log_layer_changes_name_only,
             caps_word: None,
             movemouse_smooth_diagonals: cfg.options.movemouse_smooth_diagonals,
             override_release_on_activation: cfg.options.override_release_on_activation,
@@ -773,12 +850,17 @@ impl Kanata {
             unmodded_keys: vec![],
             unmodded_mods: UnmodMods::empty(),
             unshifted_keys: vec![],
+            suppressed_keys: vec![],
             last_pressed_key: KeyCode::No,
             virtual_keys: cfg.fake_keys,
             max_key_timing_check: cfg.max_key_timing_check,
             input_devices: cfg.input_devices,
             #[cfg(feature = "tcp_server")]
             tcp_server_address: None,
+            #[cfg(feature = "tcp_server")]
+            danger_tcp_allow_keylogging: cfg.options.tcp_opts.danger_tcp_allow_keylogging,
+            #[cfg(feature = "tcp_server")]
+            host_allows_keylogging: false,
             #[cfg(all(target_os = "windows", feature = "gui"))]
             gui_opts: cfg.options.gui_opts,
             allow_hardware_repeat: if cfg.options.managed_repeat {
@@ -801,6 +883,8 @@ impl Kanata {
             },
             macro_on_press_cancel_duration: 0,
             saved_clipboard_content: Default::default(),
+            #[cfg(feature = "zippychord")]
+            zippy_configs: cfg.zippy_configs,
             #[cfg(any(
                 all(target_os = "windows", feature = "interception_driver"),
                 target_os = "linux",
@@ -809,6 +893,8 @@ impl Kanata {
                 target_os = "unknown"
             ))]
             mouse_movement_key: Arc::new(Mutex::new(cfg.options.mouse_movement_key)),
+            #[cfg(target_os = "macos")]
+            emits_mouse_buttons: Arc::new(Mutex::new(cfg.emits_mouse_buttons)),
             #[cfg(feature = "tcp_server")]
             start_time: web_time::Instant::now(),
             #[cfg(feature = "tcp_server")]
@@ -847,7 +933,20 @@ impl Kanata {
         Ok(Arc::new(Mutex::new(k)))
     }
 
-    fn do_live_reload(&mut self, _tx: &Option<Sender<ServerMessage>>) -> Result<()> {
+    #[cfg(feature = "tcp_server")]
+    pub fn allows_keylogging(&self) -> bool {
+        self.danger_tcp_allow_keylogging || self.host_allows_keylogging
+    }
+
+    /// Allow events that reveal typing (key input, tap-hold, chord and tap-dance
+    /// resolution) without `danger-tcp-allow-keylogging` in the config. For an
+    /// embedder whose control channel admits only clients it has authenticated.
+    #[cfg(feature = "tcp_server")]
+    pub fn set_host_allows_keylogging(&mut self, allow: bool) {
+        self.host_allows_keylogging = allow;
+    }
+
+    pub(crate) fn do_live_reload(&mut self, _tx: &Option<Sender<ServerMessage>>) -> Result<()> {
         let mut cfg = match cfg::new_from_file(&self.cfg_paths[self.cur_cfg_idx]) {
             Ok(c) => c,
             Err(e) => {
@@ -883,6 +982,10 @@ impl Kanata {
         self.dynamic_macro_replay_behaviour = ReplayBehaviour {
             delay: cfg.options.dynamic_macro_replay_delay_behaviour,
         };
+        #[cfg(feature = "tcp_server")]
+        {
+            self.danger_tcp_allow_keylogging = cfg.options.tcp_opts.danger_tcp_allow_keylogging;
+        }
         self.max_key_timing_check = cfg.max_key_timing_check;
         // Note: input_devices is intentionally not updated on live reload.
         // The KbdIn device_hash_to_id map is built at startup and not rebuilt.
@@ -908,7 +1011,8 @@ impl Kanata {
         }
         #[cfg(feature = "zippychord")]
         {
-            zch().zch_configure(cfg.zippy.unwrap_or_default());
+            zch().zch_configure(cfg.zippy_configs.first().cloned().unwrap_or_default());
+            self.zippy_configs = cfg.zippy_configs;
         }
 
         self.managed_repeat_state = if cfg.options.managed_repeat {
@@ -931,6 +1035,31 @@ impl Kanata {
         };
 
         *MAPPED_KEYS.lock() = cfg.mapped_keys;
+        // Hand the new projections over *after* MAPPED_KEYS is current, so the
+        // releases this produces are gated against the new mapping rather than
+        // the old one.
+        self.gamepad_config = cfg.gamepad;
+        {
+            // Whatever the new declaration is, the pointer starts from rest:
+            // a fraction of a pixel left over from the old projection has no
+            // meaning under the new one.
+            self.gamepad_accumulator.reset();
+            self.gamepad_moving = false;
+            self.gamepad_debounce_pending = false;
+            let edges = &mut self.gamepad_triggered_edges;
+            edges.clear();
+            match (&mut self.gamepad, self.gamepad_config) {
+                (Some(gamepad), config) => gamepad.reconfigure(config.unwrap_or_default(), edges),
+                // Adding controller input to a running instance needs the
+                // channel that only startup has, so it takes a restart.
+                (None, Some(_)) => log::warn!(
+                    "controller input was added by this reload, but its backend starts \
+                     at launch. Restart kanata to pick up the controller."
+                ),
+                (None, None) => {}
+            }
+            self.apply_gamepad_edges()?;
+        }
         #[cfg(any(target_os = "linux", target_os = "android"))]
         Kanata::set_repeat_rate(cfg.options.linux_opts.linux_x11_repeat_delay_rate)?;
         // The macOS mouse-tap reload hook is invoked further down, *after* the
@@ -980,6 +1109,16 @@ impl Kanata {
             }
 
             *self.mouse_movement_key.lock() = cfg.options.mouse_movement_key;
+
+            // Refresh the mouse-button-output flag so the reload install gate
+            // (below) sees whether the new config emits mouse buttons. The tap
+            // reads this Arc live, so a reload that starts emitting mouse
+            // buttons installs the tap; the tap is process-lifetime and is not
+            // uninstalled if a later reload stops emitting them.
+            #[cfg(target_os = "macos")]
+            {
+                *self.emits_mouse_buttons.lock() = cfg.emits_mouse_buttons;
+            }
 
             #[cfg(target_os = "macos")]
             crate::oskbd::ensure_mouse_listener_installed_after_reload();
@@ -1147,13 +1286,10 @@ impl Kanata {
     /// Skips WakeUp ticks and reserved keys. Feature-gated to tcp_server only.
     #[cfg(feature = "tcp_server")]
     fn emit_key_input(&self, kev: &KeyEvent, tx: &Option<Sender<ServerMessage>>) {
-        log::debug!(
-            "[KeyInput] code={:?} value={:?} tx_present={}",
-            kev.code,
-            kev.value,
-            tx.is_some()
-        );
-        if kev.value == KeyValue::WakeUp || kev.code == OsCode::KEY_RESERVED {
+        if !self.allows_keylogging()
+            || kev.value == KeyValue::WakeUp
+            || kev.code == OsCode::KEY_RESERVED
+        {
             return;
         }
         if let Some(tx) = tx {
@@ -1172,7 +1308,7 @@ impl Kanata {
             }) {
                 log::warn!("[KeyInput] drop: channel full or disconnected: {e}");
             } else {
-                log::info!(
+                log::trace!(
                     "[KeyInput] sent key={} action={:?} t={}",
                     key_name,
                     action,
@@ -1233,11 +1369,27 @@ impl Kanata {
         });
     }
 
+    fn tick_queued_vkey_releases(&mut self) {
+        if self.vkeys_to_release.is_empty() {
+            return;
+        }
+        release_next_queued_fake_key(
+            self.layout.bm(),
+            &mut self.vkeys_to_release,
+            &mut self.vkeys_pending_release,
+        );
+    }
+
     fn tick_states(&mut self, _tx: &Option<Sender<ServerMessage>>) -> Result<()> {
+        // Runs before handle_keystate_changes, which releases the first queued virtual key
+        // itself, so that only one release is forwarded per tick.
+        self.tick_queued_vkey_releases();
         self.live_reload_requested |= self.handle_keystate_changes(_tx)?;
         self.tick_managed_repeat()?;
         self.handle_scrolling()?;
         self.handle_move_mouse()?;
+        self.handle_gamepad_edges()?;
+        self.handle_gamepad_motion()?;
         self.tick_sequence_state()?;
         self.tick_idle_timeout();
         self.tick_physical_idle_timeout();
@@ -1254,6 +1406,108 @@ impl Kanata {
         Ok(())
     }
 
+    /// Drive the pointer and wheel from any control with a motion projection.
+    ///
+    /// Sampled here rather than pushed from the controller thread because a
+    /// deflection is a rate: how fast the pointer moves should depend on the
+    /// clock, not on how often a particular controller reports.
+    fn handle_gamepad_motion(&mut self) -> Result<()> {
+        let Some(gamepad) = self.gamepad.as_ref().filter(|g| g.drives_motion()) else {
+            return Ok(());
+        };
+        let demand = gamepad.demand();
+        // Recorded before the early return so `is_idle` sees both edges of it.
+        self.gamepad_moving = !demand.is_idle();
+        if demand.is_idle() {
+            // Drop any partial movement so a leftover fraction cannot surface
+            // as a stray pixel the next time a stick is pushed.
+            self.gamepad_accumulator.reset();
+            return Ok(());
+        }
+        let accrued = self.gamepad_accumulator.accrue(demand);
+        if accrued.is_empty() {
+            return Ok(());
+        }
+        // A controller pointer is still kanata's pointer, so `movemouse-speed`
+        // scales it exactly as it scales the mousemove actions.
+        let moves = accrued.mouse_moves(|distance| {
+            apply_mouse_distance_modifiers(distance, &self.move_mouse_speed_modifiers)
+        });
+        match moves {
+            // Both axes in one call, which is what keeps a diagonal from being
+            // delivered as two perpendicular steps.
+            [Some(x), Some(y)] => self.kbd_out.move_mouse_many(&[x, y])?,
+            [Some(mv), None] | [None, Some(mv)] => self.kbd_out.move_mouse(mv)?,
+            [None, None] => {}
+        }
+        for (direction, distance) in accrued.scrolls().into_iter().flatten() {
+            let distance =
+                apply_mouse_distance_modifiers(distance, &self.mousewheel_speed_modifiers);
+            self.kbd_out.scroll(direction, distance)?;
+        }
+        Ok(())
+    }
+
+    /// Advance controller thresholds that are waiting to settle.
+    ///
+    /// This follows Kanata's other millisecond waiting states: the backend
+    /// records a pending crossing, and the processing loop owns the clock and
+    /// applies the eventual edges through the normal layout path.
+    fn handle_gamepad_edges(&mut self) -> Result<()> {
+        let Some(gamepad) = self.gamepad.as_ref() else {
+            self.gamepad_debounce_pending = false;
+            return Ok(());
+        };
+        let edges = &mut self.gamepad_triggered_edges;
+        edges.clear();
+        gamepad.tick(1, edges);
+        self.gamepad_debounce_pending = gamepad.has_pending();
+        self.apply_gamepad_edges()
+    }
+
+    /// Feed edges a controller produced into the processing loop.
+    /// Reads edges from `self.gamepad_triggered_edges`.
+    ///
+    /// For the callers that already run *on* the processing thread: a live
+    /// reload and a state clean. They hand the events straight to
+    /// `handle_input_event` rather than down the input channel, because the
+    /// channel's only reader is this very thread and a self-send has to be a
+    /// `try_send` that drops a release when the queue is full.
+    ///
+    /// The controller thread cannot use this — it is a different thread — and
+    /// sends `KeyEvent`s down the channel instead. Both paths pass through the
+    /// same `defsrc` gate, and neither holds a lock across the delivery.
+    pub(crate) fn apply_gamepad_edges(&mut self) -> Result<()> {
+        thread_local! {
+            static EVENT_BUFFER: RefCell<Vec<KeyEvent>> = const { RefCell::new(vec![]) };
+        }
+        EVENT_BUFFER.with_borrow_mut(|events| {
+            events.clear();
+
+            crate::gamepad::gate_on_defsrc(&self.gamepad_triggered_edges, events);
+            for event in events.iter() {
+                self.handle_input_event(event)?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Start controller input handling if the configuration maps a controller
+    /// control or declares an analog projection. A no-op otherwise.
+    ///
+    /// Separate from `new` because the backend needs the channel into the
+    /// processing loop, which does not exist until the caller has built it.
+    pub fn start_gamepad_handling_if_configured(kanata: &Arc<Mutex<Self>>, tx: Sender<KeyEvent>) {
+        let mut k = kanata.lock();
+        let Some(config) = k.gamepad_config else {
+            return;
+        };
+        let devices = k.input_devices.clone();
+        let handle = crate::gamepad::GamepadHandle::new(config, devices.as_deref());
+        handle.spawn_backend(tx);
+        k.gamepad = Some(handle);
+    }
+
     fn handle_scrolling(&mut self) -> Result<()> {
         if let Some((direction, distance)) = update_scrollstate_get_result(&mut self.scroll_state) {
             match distance {
@@ -1261,6 +1515,8 @@ impl Kanata {
                     self.scroll_state = None;
                 }
                 _ => {
+                    let distance =
+                        apply_mouse_distance_modifiers(distance, &self.mousewheel_speed_modifiers);
                     self.kbd_out.scroll(direction, distance)?;
                 }
             }
@@ -1272,6 +1528,8 @@ impl Kanata {
                     self.hscroll_state = None;
                 }
                 _ => {
+                    let distance =
+                        apply_mouse_distance_modifiers(distance, &self.mousewheel_speed_modifiers);
                     self.kbd_out.scroll(direction, distance)?;
                 }
             }
@@ -1434,56 +1692,69 @@ impl Kanata {
     /// Returns whether live reload was requested.
     fn handle_keystate_changes(&mut self, _tx: &Option<Sender<ServerMessage>>) -> Result<bool> {
         #[cfg(feature = "tcp_server")]
+        let allow_keylogging = self.allows_keylogging();
+        #[cfg(feature = "tcp_server")]
         let layer_info = &self.layer_info;
         let layout = self.layout.bm();
         let custom_event = layout.tick();
 
         #[cfg(feature = "tcp_server")]
-        if let Some(hold_info) = layout.tap_hold_tracker.take_hold_activated()
-            && hold_info.coord.0 == NORMAL_KEY_ROW
-            && let Some(tx) = _tx
-        {
-            let osc = OsCode::from(hold_info.coord.1);
-            let key = osc.to_string().to_lowercase();
-            let reason_str = hold_info.reason.as_str();
-            log::debug!(
-                "HoldActivated: key={key} reason={reason_str} coord={:?}",
-                hold_info.coord
-            );
-            match tx.try_send(ServerMessage::HoldActivated {
-                key,
-                reason: Some(reason_str.to_string()),
-            }) {
-                Ok(_) => {}
-                Err(error) => {
-                    log::error!("could not send HoldActivated event: {}", error);
+        if allow_keylogging {
+            let key_name = |key_pos| {
+                if key_pos < KEY_MAX {
+                    let osc = OsCode::from(key_pos);
+                    osc.to_string().to_lowercase()
+                } else {
+                    // The chordsv2 internals uses unnameable faked higher key positions for the
+                    // coordinates of activated actions within keyberon states.
+                    // Give them a custom name.
+                    format!("chordsv2:{}", key_pos - KEY_MAX)
+                }
+            };
+            if let Some(hold_info) = layout.tap_hold_tracker.take_hold_activated()
+                && hold_info.coord.0 == NORMAL_KEY_ROW
+                && let Some(tx) = _tx
+            {
+                let key = key_name(hold_info.coord.1);
+                let reason_str = hold_info.reason.as_str();
+                log::warn!(
+                    "HoldActivated: key={key} reason={reason_str} coord={:?}",
+                    hold_info.coord
+                );
+                match tx.try_send(ServerMessage::HoldActivated {
+                    key,
+                    reason: Some(reason_str.to_string()),
+                }) {
+                    Ok(_) => {}
+                    Err(error) => {
+                        log::error!("could not send HoldActivated event: {}", error);
+                    }
+                }
+            }
+            if let Some(tap_info) = layout.tap_hold_tracker.take_tap_activated()
+                && tap_info.coord.0 == NORMAL_KEY_ROW
+                && let Some(tx) = _tx
+            {
+                let key = key_name(tap_info.coord.1);
+                let reason_str = tap_info.reason.as_str();
+                log::warn!(
+                    "TapActivated: key={key} reason={reason_str} coord={:?}",
+                    tap_info.coord
+                );
+                match tx.try_send(ServerMessage::TapActivated {
+                    key,
+                    reason: Some(reason_str.to_string()),
+                }) {
+                    Ok(_) => {}
+                    Err(error) => {
+                        log::error!("could not send TapActivated event: {}", error);
+                    }
                 }
             }
         }
         #[cfg(feature = "tcp_server")]
-        if let Some(tap_info) = layout.tap_hold_tracker.take_tap_activated()
-            && tap_info.coord.0 == NORMAL_KEY_ROW
-            && let Some(tx) = _tx
-        {
-            let osc = OsCode::from(tap_info.coord.1);
-            let key = osc.to_string().to_lowercase();
-            let reason_str = tap_info.reason.as_str();
-            log::debug!(
-                "TapActivated: key={key} reason={reason_str} coord={:?}",
-                tap_info.coord
-            );
-            match tx.try_send(ServerMessage::TapActivated {
-                key,
-                reason: Some(reason_str.to_string()),
-            }) {
-                Ok(_) => {}
-                Err(error) => {
-                    log::error!("could not send TapActivated event: {}", error);
-                }
-            }
-        }
-        #[cfg(feature = "tcp_server")]
-        if let Some(chord_info) = layout.chord_tap_dance_tracker.take_chord_resolved()
+        if allow_keylogging
+            && let Some(chord_info) = layout.chord_tap_dance_tracker.take_chord_resolved()
             && let Some(tx) = _tx
         {
             let keys = chord_info
@@ -1504,7 +1775,8 @@ impl Kanata {
             }
         }
         #[cfg(feature = "tcp_server")]
-        if let Some(td_info) = layout.chord_tap_dance_tracker.take_tap_dance_resolved()
+        if allow_keylogging
+            && let Some(td_info) = layout.chord_tap_dance_tracker.take_tap_dance_resolved()
             && td_info.coord.0 == NORMAL_KEY_ROW
             && let Some(tx) = _tx
         {
@@ -1548,6 +1820,9 @@ impl Kanata {
                 CustomAction::Unshifted { keys } => {
                     self.unshifted_keys.extend(keys.iter());
                 }
+                CustomAction::Suppressed { suppressed_keys } => {
+                    self.suppressed_keys.extend(suppressed_keys.iter());
+                }
                 CustomAction::SequenceNoerase(noerase_count) => {
                     if let Some(state) = self.sequence_state.get_active() {
                         log::debug!("adding noerase: {noerase_count}");
@@ -1562,6 +1837,10 @@ impl Kanata {
                 }
                 CustomAction::Unshifted { keys } => {
                     self.unshifted_keys.retain(|k| !keys.contains(k));
+                }
+                CustomAction::Suppressed { suppressed_keys } => {
+                    self.suppressed_keys
+                        .retain(|k| !suppressed_keys.contains(k));
                 }
                 CustomAction::ReverseReleaseOrder => {
                     reverse_release_order = true;
@@ -1590,6 +1869,9 @@ impl Kanata {
         if !self.unshifted_keys.is_empty() {
             cur_keys.retain(|k| !matches!(k, KeyCode::LShift | KeyCode::RShift));
             cur_keys.extend(self.unshifted_keys.iter());
+        }
+        if !self.suppressed_keys.is_empty() {
+            cur_keys.retain(|k| !self.suppressed_keys.contains(k))
         }
 
         self.overrides.override_keys(
@@ -1733,6 +2015,35 @@ impl Kanata {
                 )?;
             } else {
                 log::debug!("key press     {:?}", k);
+
+                // BUG(#2157): Halt wheel in decelerating state on new mod press.
+                // It is undesirable to have a lingering mwheel deceleration
+                // when pressing a new modifier key like control or alt,
+                // because these mod keys often interact with the ongoing mwheel activity
+                // in non-independent ways, e.g. zooming in/out.
+                if k.is_mod() {
+                    let v_is_decelerating =
+                        self.scroll_state.as_ref().is_some_and(|vscroll_state| {
+                            vscroll_state
+                                .scroll_accel_state
+                                .as_ref()
+                                .is_some_and(|vscroll_acc_state| vscroll_acc_state.scroll_released)
+                        });
+                    if v_is_decelerating {
+                        self.scroll_state = None;
+                    }
+                    let h_is_decelerating =
+                        self.hscroll_state.as_ref().is_some_and(|hscroll_state| {
+                            hscroll_state
+                                .scroll_accel_state
+                                .as_ref()
+                                .is_some_and(|hscroll_acc_state| hscroll_acc_state.scroll_released)
+                        });
+                    if h_is_decelerating {
+                        self.hscroll_state = None;
+                    }
+                }
+
                 if let Err(e) = press_key(&mut self.kbd_out, k.into()) {
                     bail!("failed to press key: {:?}", e);
                 }
@@ -1780,42 +2091,19 @@ impl Kanata {
                         interval,
                         distance,
                         inertial_scroll_params,
-                    } => match direction {
-                        MWheelDirection::Up | MWheelDirection::Down => {
-                            self.scroll_state = Some(ScrollState {
-                                direction: *direction,
-                                distance: *distance,
-                                ticks_until_scroll: 0,
-                                interval: *interval,
-                                scroll_accel_state: inertial_scroll_params.as_ref().map(|isp|
-                                    ScrollAccelState {
-                                        deceleration_multiplier: isp.deceleration_multiplier.0,
-                                        acceleration_multiplier: isp.acceleration_multiplier.0,
-                                        max_velocity: isp.maximum_velocity.0,
-                                        current_velocity: isp.initial_velocity.0,
-                                        scroll_released: false,
-                                    }
-                                ),
-                            })
+                    } => {
+                        let state = new_scroll_state(
+                            *direction,
+                            *interval,
+                            *distance,
+                            *inertial_scroll_params,
+                        );
+                        if is_vertical_scroll_direction(*direction) {
+                            self.scroll_state = Some(state);
+                        } else {
+                            self.hscroll_state = Some(state);
                         }
-                        MWheelDirection::Left | MWheelDirection::Right => {
-                            self.hscroll_state = Some(ScrollState {
-                                direction: *direction,
-                                distance: *distance,
-                                ticks_until_scroll: 0,
-                                interval: *interval,
-                                scroll_accel_state: inertial_scroll_params.as_ref().map(|isp|
-                                    ScrollAccelState {
-                                        deceleration_multiplier: isp.deceleration_multiplier.0,
-                                        acceleration_multiplier: isp.acceleration_multiplier.0,
-                                        max_velocity: isp.maximum_velocity.0,
-                                        current_velocity: isp.initial_velocity.0,
-                                        scroll_released: false,
-                                    }
-                                ),
-                            })
-                        }
-                    },
+                    }
                     CustomAction::MWheelNotch { direction } => {
                         self.kbd_out
                             .scroll(*direction, HI_RES_SCROLL_UNITS_IN_LO_RES)?;
@@ -1851,43 +2139,73 @@ impl Kanata {
                         min_distance,
                         max_distance,
                     } => {
-                        let move_mouse_accel_state = match (
-                            self.movemouse_inherit_accel_state,
-                            &self.move_mouse_state_horizontal,
-                            &self.move_mouse_state_vertical,
-                        ) {
-                            (
-                                true,
-                                Some(MoveMouseState {
-                                    move_mouse_accel_state: Some(s),
-                                    ..
-                                }),
-                                _,
-                            )
-                            | (
-                                true,
-                                _,
-                                Some(MoveMouseState {
-                                    move_mouse_accel_state: Some(s),
-                                    ..
-                                }),
-                            ) => *s,
-                            _ => {
-                                let f_max_distance: f64 = *max_distance as f64;
-                                let f_min_distance: f64 = *min_distance as f64;
-                                let f_accel_time: f64 = *accel_time as f64;
-                                let increment =
-                                    (f_max_distance - f_min_distance) / f_accel_time;
-
-                                MoveMouseAccelState {
-                                    accel_ticks_from_min: 0,
-                                    accel_ticks_until_max: *accel_time,
-                                    accel_increment: increment,
-                                    min_distance: *min_distance,
-                                    max_distance: *max_distance,
-                                }
-                            }
+                        // Inheriting acceleration is normally desired so that a new
+                        // axis starts at the same speed as one already in flight
+                        // (e.g. diagonal movement), matching QMK's behavior. But
+                        // reversing direction on the *same* axis (accel-left held,
+                        // then accel-right pressed) must reset instead of
+                        // inheriting: otherwise the maxed-out speed carries into
+                        // the reversed movement and causes a jarring turnaround
+                        // on overshoot. The other axis is unaffected by this axis
+                        // reversing, so it stays eligible to be inherited from.
+                        let is_horizontal = matches!(
+                            direction,
+                            MoveDirection::Left | MoveDirection::Right
+                        );
+                        let same_axis_state = if is_horizontal {
+                            &self.move_mouse_state_horizontal
+                        } else {
+                            &self.move_mouse_state_vertical
                         };
+                        let reversing_direction = matches!(
+                            same_axis_state,
+                            Some(MoveMouseState { direction: active, .. })
+                                if is_opposite_move_direction(*active, *direction)
+                        );
+                        let is_vertical = !is_horizontal;
+                        let horizontal_source = self
+                            .move_mouse_state_horizontal
+                            .as_ref()
+                            .filter(|_| is_vertical || !reversing_direction);
+                        let vertical_source = self
+                            .move_mouse_state_vertical
+                            .as_ref()
+                            .filter(|_| is_horizontal || !reversing_direction);
+                        let inherited_accel_state = if self.movemouse_inherit_accel_state {
+                            match (horizontal_source, vertical_source) {
+                                (
+                                    Some(MoveMouseState {
+                                        move_mouse_accel_state: Some(s),
+                                        ..
+                                    }),
+                                    _,
+                                )
+                                | (
+                                    _,
+                                    Some(MoveMouseState {
+                                        move_mouse_accel_state: Some(s),
+                                        ..
+                                    }),
+                                ) => Some(*s),
+                                _ => None,
+                            }
+                        } else {
+                            None
+                        };
+                        let move_mouse_accel_state = inherited_accel_state.unwrap_or_else(|| {
+                            let f_max_distance: f64 = *max_distance as f64;
+                            let f_min_distance: f64 = *min_distance as f64;
+                            let f_accel_time: f64 = *accel_time as f64;
+                            let increment = (f_max_distance - f_min_distance) / f_accel_time;
+
+                            MoveMouseAccelState {
+                                accel_ticks_from_min: 0,
+                                accel_ticks_until_max: *accel_time,
+                                accel_increment: increment,
+                                min_distance: *min_distance,
+                                max_distance: *max_distance,
+                            }
+                        });
 
                         match direction {
                             MoveDirection::Up | MoveDirection::Down => {
@@ -1915,6 +2233,13 @@ impl Kanata {
                         log::debug!(
                             "movemousespeed modifiers: {:?}",
                             self.move_mouse_speed_modifiers
+                        );
+                    }
+                    CustomAction::MouseWheelSpeed { speed } => {
+                        self.mousewheel_speed_modifiers.push(*speed);
+                        log::debug!(
+                            "mousewheel speed modifiers: {:?}",
+                            self.mousewheel_speed_modifiers
                         );
                     }
                     CustomAction::Cmd(_cmd) => {
@@ -2121,13 +2446,29 @@ impl Kanata {
                     CustomAction::ClipboardSaveCmdSet(id, cmd_params) => {
                         clpb_save_cmd_set(*id, cmd_params, &mut self.saved_clipboard_content);
                     }
+                    CustomAction::ZippyChangeConfig(_idx) => {
+                        #[cfg(feature = "zippychord")]
+                        zch().zch_configure(self.zippy_configs[usize::from(*_idx)].clone());
+                    }
                     CustomAction::ClipboardSaveSwap(id1, id2) => {
                         clpb_save_swap(*id1, *id2, &mut self.saved_clipboard_content);
+                    }
+                    CustomAction::FakeKeyReleaseAll => {
+                        log::debug!("releasing all virtual keys");
+                        queue_release_all_fake_keys(layout, &mut self.vkeys_to_release);
+                        // Release the first one now so that it comes before any press that
+                        // follows in the same action, e.g. in multi.
+                        release_next_queued_fake_key(
+                            layout,
+                            &mut self.vkeys_to_release,
+                            &mut self.vkeys_pending_release,
+                        );
                     }
                     CustomAction::FakeKeyOnRelease { .. }
                     | CustomAction::DelayOnRelease(_)
                     | CustomAction::Unmodded { .. }
                     | CustomAction::Unshifted { .. }
+                    | CustomAction::Suppressed { .. }
                     // Note: ReverseReleaseOrder is already handled earlier on.
                     | CustomAction::ReverseReleaseOrder
                     | CustomAction::CancelMacroOnRelease => {}
@@ -2178,46 +2519,55 @@ impl Kanata {
                 CustomAction::Mouse(btn) => {
                     self.kbd_out.release_btn(*btn)?;
                 }
-                CustomAction::MWheel { direction, .. } => match direction {
-                    MWheelDirection::Up | MWheelDirection::Down => {
-                        if let Some(ss) = &mut self.scroll_state
-                            && ss.direction == *direction
-                        {
-                            ss.distance = 0;
-                            if let Some(acs) = &mut ss.scroll_accel_state {
-                                acs.scroll_released = true
+                CustomAction::MWheel { direction, .. } => {
+                    // As with movement, an axis only tracks one scroll at a
+                    // time, so the released action owns that state only while
+                    // the directions match. Another scroll key on the axis may
+                    // still be held (e.g. up and down both held and down is
+                    // released first); resume that one rather than stopping the
+                    // axis and leaving a held key doing nothing. With nothing
+                    // left holding it, stop as before, which lets an inertial
+                    // scroll decelerate instead of cutting out.
+                    let is_vertical = is_vertical_scroll_direction(*direction);
+                    let axis_state = if is_vertical {
+                        &mut self.scroll_state
+                    } else {
+                        &mut self.hscroll_state
+                    };
+                    if let Some(ss) = axis_state
+                        && ss.direction == *direction
+                    {
+                        match resume_scroll_on_axis(&layout.states, is_vertical) {
+                            Some(resumed) => *ss = resumed,
+                            None => {
+                                ss.distance = 0;
+                                if let Some(acs) = &mut ss.scroll_accel_state {
+                                    acs.scroll_released = true
+                                }
                             }
                         }
                     }
-                    MWheelDirection::Left | MWheelDirection::Right => {
-                        if let Some(ss) = &mut self.hscroll_state
-                            && ss.direction == *direction
-                        {
-                            ss.distance = 0;
-                            if let Some(acs) = &mut ss.scroll_accel_state {
-                                acs.scroll_released = true
-                            }
-                        }
-                    }
-                },
+                }
                 CustomAction::MoveMouse { direction, .. }
                 | CustomAction::MoveMouseAccel { direction, .. } => {
-                    match direction {
-                        MoveDirection::Up | MoveDirection::Down => {
-                            if let Some(move_mouse_state_vertical) = &self.move_mouse_state_vertical
-                                && move_mouse_state_vertical.direction == *direction
-                            {
-                                self.move_mouse_state_vertical = None;
-                            }
-                        }
-                        MoveDirection::Left | MoveDirection::Right => {
-                            if let Some(move_mouse_state_horizontal) =
-                                &self.move_mouse_state_horizontal
-                                && move_mouse_state_horizontal.direction == *direction
-                            {
-                                self.move_mouse_state_horizontal = None;
-                            }
-                        }
+                    // An axis only tracks one movement at a time, so the
+                    // released action is only the owner of that state if the
+                    // directions still match. When it is the owner, another
+                    // movement key on the same axis may still be held (e.g.
+                    // left and right both held and right is released first);
+                    // resume that one instead of stopping the axis, which
+                    // would leave a held key doing nothing until re-pressed.
+                    let is_vertical = is_vertical_move_direction(*direction);
+                    let axis_state = if is_vertical {
+                        &mut self.move_mouse_state_vertical
+                    } else {
+                        &mut self.move_mouse_state_horizontal
+                    };
+                    if axis_state
+                        .as_ref()
+                        .is_some_and(|s| s.direction == *direction)
+                    {
+                        *axis_state = resume_move_mouse_on_axis(&layout.states, is_vertical);
                     }
                     if self.movemouse_smooth_diagonals {
                         self.movemouse_buffer = None
@@ -2234,6 +2584,19 @@ impl Kanata {
                     log::debug!(
                         "movemousespeed modifiers: {:?}",
                         self.move_mouse_speed_modifiers
+                    );
+                }
+                CustomAction::MouseWheelSpeed { speed } => {
+                    if let Some(idx) = self
+                        .mousewheel_speed_modifiers
+                        .iter()
+                        .position(|s| *s == *speed)
+                    {
+                        self.mousewheel_speed_modifiers.remove(idx);
+                    }
+                    log::debug!(
+                        "mousewheel speed modifiers: {:?}",
+                        self.mousewheel_speed_modifiers
                     );
                 }
                 CustomAction::DelayOnRelease(delay) => {
@@ -2415,7 +2778,12 @@ impl Kanata {
     }
 
     fn print_layer(&self, layer: usize) {
-        if self.log_layer_changes {
+        if !self.log_layer_changes {
+            return;
+        }
+        if self.log_layer_changes_name_only {
+            log::info!("Entered layer: {}", self.layer_info[layer].name);
+        } else {
             log::info!("Entered layer:\n\n{}", self.layer_info[layer].cfg_text);
         }
     }
@@ -2456,7 +2824,10 @@ impl Kanata {
                         let mut clients = clients.lock();
                         let mut stale_clients = vec![];
                         for (id, client) in &mut *clients {
-                            match client.write_all(&notification) {
+                            if !client.is_subscribed_to(&event) {
+                                continue;
+                            }
+                            match client.stream.write_all(&notification) {
                                 Ok(_) => {
                                     log::debug!("layer change notification sent");
                                 }
@@ -2475,7 +2846,7 @@ impl Kanata {
                             // A client that timed out may still be connected; close
                             // it so its reader thread ends too.
                             if let Some(client) = clients.remove(id) {
-                                client.shutdown();
+                                client.stream.shutdown();
                             }
                         }
                     }
@@ -2528,7 +2899,12 @@ impl Kanata {
                     {
                         let mut k = kanata.lock();
                         info!("Init: releasing {:?}", kev.code);
-                        k.kbd_out.release_key(kev.code).expect("key released");
+                        // Through `output_logic`, not `KbdOut` directly: this
+                        // drain runs while the controller backend is already
+                        // delivering, and a pad code has no scancode for the
+                        // OS layer to emit. On macOS writing one is an `Err`
+                        // that the `expect` below would turn into a panic.
+                        release_key(&mut k.kbd_out, kev.code).expect("key released");
                     }
                     std::thread::sleep(time::Duration::from_millis(1));
                 }
@@ -2924,6 +3300,9 @@ impl Kanata {
     pub fn is_idle(&self) -> bool {
         let pressed_keys_means_not_idle =
             !self.waiting_for_idle.is_empty() || self.live_reload_requested;
+        if self.gamepad_moving || self.gamepad_debounce_pending {
+            return false;
+        }
         let layout = self.layout.b();
         layout.queue.is_empty()
             && zippy_is_idle()
@@ -2943,6 +3322,7 @@ impl Kanata {
             && self.dynamic_macro_replay_state.is_none()
             && self.caps_word.is_none()
             && self.vkeys_pending_release.is_empty()
+            && self.vkeys_to_release.is_empty()
             && self
                 .managed_repeat_state
                 .as_ref()
@@ -2974,6 +3354,123 @@ fn run_multi_cmd(cmds: Vec<(Option<log::Level>, Option<log::Level>, Vec<String>)
             }
         }
     });
+}
+
+/// Returns true if the two directions are exact opposites on the same axis
+/// (up/down or left/right).
+fn is_opposite_move_direction(a: MoveDirection, b: MoveDirection) -> bool {
+    use MoveDirection::*;
+    matches!(
+        (a, b),
+        (Up, Down) | (Down, Up) | (Left, Right) | (Right, Left)
+    )
+}
+
+/// Builds the movement state to resume on an axis from the most recently
+/// pressed movement action that is still held on it, if there is one. States
+/// are in press order, so the last match is the newest. Acceleration restarts
+/// from the minimum distance: the speed of the movement that just ended must
+/// not carry over into the resumed one.
+fn resume_move_mouse_on_axis<'a>(
+    states: &[State<'a, &'a CustomAction>],
+    is_vertical: bool,
+) -> Option<MoveMouseState> {
+    states.iter().rev().find_map(|state| {
+        let State::Custom { value, .. } = state else {
+            return None;
+        };
+        match **value {
+            CustomAction::MoveMouse {
+                direction,
+                interval,
+                distance,
+            } if is_vertical_move_direction(*direction) == is_vertical => Some(MoveMouseState {
+                direction: *direction,
+                distance: *distance,
+                ticks_until_move: 0,
+                interval: *interval,
+                move_mouse_accel_state: None,
+            }),
+            CustomAction::MoveMouseAccel {
+                direction,
+                interval,
+                accel_time,
+                min_distance,
+                max_distance,
+            } if is_vertical_move_direction(*direction) == is_vertical => Some(MoveMouseState {
+                direction: *direction,
+                distance: *min_distance,
+                ticks_until_move: 0,
+                interval: *interval,
+                move_mouse_accel_state: Some(MoveMouseAccelState {
+                    accel_ticks_from_min: 0,
+                    accel_ticks_until_max: *accel_time,
+                    accel_increment: (f64::from(*max_distance) - f64::from(*min_distance))
+                        / f64::from(*accel_time),
+                    min_distance: *min_distance,
+                    max_distance: *max_distance,
+                }),
+            }),
+            _ => None,
+        }
+    })
+}
+
+/// Builds the scroll state to resume on an axis from the most recently pressed
+/// scroll action that is still held on it, if there is one. States are in press
+/// order, so the last match is the newest.
+fn resume_scroll_on_axis<'a>(
+    states: &[State<'a, &'a CustomAction>],
+    is_vertical: bool,
+) -> Option<ScrollState> {
+    states.iter().rev().find_map(|state| {
+        let State::Custom { value, .. } = state else {
+            return None;
+        };
+        match **value {
+            CustomAction::MWheel {
+                direction,
+                interval,
+                distance,
+                inertial_scroll_params,
+            } if is_vertical_scroll_direction(*direction) == is_vertical => Some(new_scroll_state(
+                *direction,
+                *interval,
+                *distance,
+                *inertial_scroll_params,
+            )),
+            _ => None,
+        }
+    })
+}
+
+fn new_scroll_state(
+    direction: MWheelDirection,
+    interval: u16,
+    distance: u16,
+    inertial_scroll_params: Option<&'static MWheelInertial>,
+) -> ScrollState {
+    ScrollState {
+        direction,
+        distance,
+        ticks_until_scroll: 0,
+        interval,
+        scroll_accel_state: inertial_scroll_params.map(|isp| ScrollAccelState {
+            deceleration_multiplier: isp.deceleration_multiplier.0,
+            acceleration_multiplier: isp.acceleration_multiplier.0,
+            max_velocity: isp.maximum_velocity.0,
+            current_velocity: isp.initial_velocity.0,
+            scroll_released: false,
+        }),
+    }
+}
+
+fn is_vertical_scroll_direction(direction: MWheelDirection) -> bool {
+    matches!(direction, MWheelDirection::Up | MWheelDirection::Down)
+}
+
+fn is_vertical_move_direction(direction: MoveDirection) -> bool {
+    matches!(direction, MoveDirection::Up | MoveDirection::Down)
 }
 
 fn apply_mouse_distance_modifiers(initial_distance: u16, mods: &Vec<u16>) -> u16 {
@@ -3028,6 +3525,17 @@ pub fn clean_state(kanata: &Arc<Mutex<Kanata>>, tick: u128) -> Result<()> {
     let layout = k.layout.bm();
     #[cfg(all(not(feature = "interception_driver"), target_os = "windows"))]
     release_normalkey_states(layout);
+    // Controller input never enters PRESSED_KEYS — it arrives on the channel
+    // rather than from the OS hook — so the sweep below cannot reach a control
+    // a pad is holding. Release those from the engine that does know.
+    {
+        let k = &mut *k;
+        k.gamepad_triggered_edges.clear();
+        if let Some(gamepad) = &mut k.gamepad {
+            gamepad.release_all(&mut k.gamepad_triggered_edges);
+        }
+        k.apply_gamepad_edges()?;
+    }
     k.tick_ms(tick, &None)?;
     #[cfg(not(any(target_os = "linux", target_os = "android")))]
     {
@@ -3148,10 +3656,16 @@ pub fn handle_fakekey_action<'a, const C: usize, const R: usize, T>(
     T: 'a + std::fmt::Debug + Copy,
 {
     match action {
-        FakeKeyAction::Press => layout.event(Event::Press(x, y)),
+        FakeKeyAction::Press => {
+            if !states_has_coord(&layout.states, x, y) {
+                layout.event(Event::Press(x, y))
+            }
+        }
         FakeKeyAction::Release => layout.event(Event::Release(x, y)),
         FakeKeyAction::Tap => {
-            layout.event(Event::Press(x, y));
+            if !states_has_coord(&layout.states, x, y) {
+                layout.event(Event::Press(x, y));
+            }
             layout.event(Event::Release(x, y));
         }
         FakeKeyAction::Toggle => {
@@ -3161,6 +3675,48 @@ pub fn handle_fakekey_action<'a, const C: usize, const R: usize, T>(
             };
         }
     };
+}
+
+/// Queue every virtual key that currently has an active state in the layout for release.
+/// Anything still queued from an earlier call is replaced.
+fn queue_release_all_fake_keys<'a, const C: usize, const R: usize, T>(
+    layout: &Layout<'a, C, R, T>,
+    vkeys_to_release: &mut Vec<u16>,
+) where
+    T: 'a + std::fmt::Debug + Copy,
+{
+    vkeys_to_release.clear();
+    vkeys_to_release.extend(
+        layout
+            .states
+            .iter()
+            .filter_map(|s| s.coord())
+            .filter(|&(x, _)| x == FAKE_KEY_ROW)
+            .map(|(_, y)| y),
+    );
+    // Reverse order, so that popping from the back releases the lowest index first.
+    vkeys_to_release.sort_unstable_by(|a, b| b.cmp(a));
+    vkeys_to_release.dedup();
+}
+
+/// Release the next queued virtual key that is still active. Releases at most one.
+fn release_next_queued_fake_key<'a, const C: usize, const R: usize, T>(
+    layout: &mut Layout<'a, C, R, T>,
+    vkeys_to_release: &mut Vec<u16>,
+    vkeys_pending_release: &mut HashMap<Coord, u16>,
+) where
+    T: 'a + std::fmt::Debug + Copy,
+{
+    while let Some(y) = vkeys_to_release.pop() {
+        if !states_has_coord(&layout.states, FAKE_KEY_ROW, y) {
+            continue;
+        }
+        // Forget a pending hold-for-duration release of this virtual key,
+        // so that a later hold-for-duration presses it again.
+        vkeys_pending_release.remove(&Coord { x: FAKE_KEY_ROW, y });
+        layout.event(Event::Release(FAKE_KEY_ROW, y));
+        return;
+    }
 }
 
 #[cfg(feature = "tcp_server")]
@@ -3179,17 +3735,7 @@ fn resolve_action_desc(desc: &str, layer_info: &[LayerInfo]) -> String {
 }
 
 fn states_has_coord<T>(states: &[State<T>], x: u8, y: u16) -> bool {
-    states.iter().any(|s| match s {
-        State::NormalKey { coord, .. }
-        | State::LayerModifier { coord, .. }
-        | State::Custom { coord, .. }
-        | State::NoOpInput { coord }
-        | State::RepeatingSequence { coord, .. } => *coord == (x, y),
-        State::FakeKey { .. }
-        | State::SeqCustomPending(_)
-        | State::SeqCustomActive(_)
-        | State::Tombstone => false,
-    })
+    states.iter().any(|s| s.coord() == Some((x, y)))
 }
 
 #[cfg(any(

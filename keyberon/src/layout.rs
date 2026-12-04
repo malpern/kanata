@@ -25,7 +25,7 @@ pub use kanata_keyberon_macros::*;
 mod contextual_execution;
 use contextual_execution::*;
 
-use std::num::NonZeroU16;
+use std::{collections::VecDeque, num::NonZeroU16};
 
 use crate::chord::*;
 use crate::key_code::KeyCode;
@@ -68,20 +68,11 @@ pub(crate) type Queue = ArrayDeque<Queued, QUEUE_SIZE, arraydeque::behavior::Wra
 /// that occur during a Waiting event.
 type PressedQueue = ArrayDeque<KCoord, QUEUE_SIZE>;
 
-/// The maximum number of actions that can be activated concurrently via chord decomposition or
-/// activation of multiple switch cases using fallthrough.
-pub const ACTION_QUEUE_LEN: usize = 8;
-
-pub const CUSTOM_EVENT_RELEASE_QUEUE_LEN: usize = 16;
-
-/// The queue is currently only used for chord decomposition when a longer chord does not result in
-/// an action, but splitting it into smaller chords would. The buffer size of 8 should be more than
-/// enough for real world usage, but if one wanted to be extra safe, this should be ChordKeys::BITS
-/// since that should guarantee that all potentially queueable actions can fit.
-type ActionQueue<'a, T> =
-    ArrayDeque<QueuedAction<'a, T>, ACTION_QUEUE_LEN, arraydeque::behavior::Wrapping>;
-type CustomEventReleaseQueue<'a, T> =
-    ArrayDeque<&'a T, CUSTOM_EVENT_RELEASE_QUEUE_LEN, arraydeque::behavior::Wrapping>;
+/// Queue of actions deferred across ticks (e.g., extra custom actions in `MultipleActions`,
+/// chord decomposition, and switch fallthrough).
+type ActionQueue<'a, T> = VecDeque<QueuedAction<'a, T>>;
+/// Queue of deferred custom action release events emitted one per tick.
+type CustomEventReleaseQueue<'a, T> = VecDeque<&'a T>;
 type Delay = u16;
 pub(crate) type QueuedAction<'a, T> = Option<(KCoord, Delay, &'a Action<'a, T>, LayerStack)>;
 
@@ -321,6 +312,7 @@ pub struct NormalKeyFlags(pub u8);
 
 pub const NORMAL_KEY_FLAG_CLEAR_ON_NEXT_ACTION: u8 = 0x01;
 pub const NORMAL_KEY_FLAG_CLEAR_ON_NEXT_RELEASE: u8 = 0x02;
+pub const NORMAL_KEY_FLAG_IS_ONESHOT: u8 = 0x04;
 
 impl NormalKeyFlags {
     pub fn nkf_clear_on_next_action(self) -> bool {
@@ -328,6 +320,27 @@ impl NormalKeyFlags {
     }
     pub fn nkf_clear_on_next_release(self) -> bool {
         (self.0 & NORMAL_KEY_FLAG_CLEAR_ON_NEXT_RELEASE) == NORMAL_KEY_FLAG_CLEAR_ON_NEXT_RELEASE
+    }
+    pub fn nkf_is_oneshot(self) -> bool {
+        self.0 & NORMAL_KEY_FLAG_IS_ONESHOT == NORMAL_KEY_FLAG_IS_ONESHOT
+    }
+}
+
+/// Metadata about LayerModifier flags.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct LayerModifierFlags(pub u8);
+
+pub const LAYER_MODIFIER_FLAG_IS_ONESHOT: u8 = 0x01;
+
+impl LayerModifierFlags {
+    pub fn lmf_oneshot_flag(is_oneshot: bool) -> Self {
+        Self(match is_oneshot {
+            false => 0,
+            true => LAYER_MODIFIER_FLAG_IS_ONESHOT,
+        })
+    }
+    pub fn lmf_is_oneshot(self) -> bool {
+        self.0 & LAYER_MODIFIER_FLAG_IS_ONESHOT == LAYER_MODIFIER_FLAG_IS_ONESHOT
     }
 }
 
@@ -341,6 +354,7 @@ pub enum State<'a, T: 'a> {
     LayerModifier {
         value: usize,
         coord: KCoord,
+        flags: LayerModifierFlags,
     },
     Custom {
         value: &'a T,
@@ -416,9 +430,7 @@ impl<'a, T: 'a> State<'a, T> {
                 match custom {
                     CustomEvent::NoEvent => custom.update(CustomEvent::Release(value)),
                     _ => {
-                        if custom_release_queue.push_back(value).is_some() {
-                            panic!("overflowed custom action release queue");
-                        }
+                        custom_release_queue.push_back(value);
                     }
                 }
                 None
@@ -466,6 +478,13 @@ impl<'a, T: 'a> State<'a, T> {
                 (flags.0 & NORMAL_KEY_FLAG_CLEAR_ON_NEXT_RELEASE)
                     == NORMAL_KEY_FLAG_CLEAR_ON_NEXT_RELEASE
             }
+            _ => false,
+        }
+    }
+    pub fn is_oneshot(&self) -> bool {
+        match self {
+            NormalKey { flags, .. } => flags.nkf_is_oneshot(),
+            LayerModifier { flags, .. } => flags.lmf_is_oneshot(),
             _ => false,
         }
     }
@@ -607,9 +626,17 @@ impl<'a, T: std::fmt::Debug> WaitingState<'a, T> {
         match cfg {
             HoldTapConfig::Default => (),
             HoldTapConfig::HoldOnOtherKeyPress => {
-                if queued.iter().any(|s| s.event.is_press()) {
-                    self.reason = Some(TapHoldReason::OtherKeyPress);
-                    return Some(WaitingAction::Hold);
+                for s in queued.iter() {
+                    if s.event.coord() == self.coord {
+                        if s.event.is_release() {
+                            break;
+                        }
+                        continue;
+                    }
+                    if s.event.is_press() {
+                        self.reason = Some(TapHoldReason::OtherKeyPress);
+                        return Some(WaitingAction::Hold);
+                    }
                 }
             }
             HoldTapConfig::Order { buffer, .. } => {
@@ -622,13 +649,19 @@ impl<'a, T: std::fmt::Debug> WaitingState<'a, T> {
                 // fast typing to resolve as Tap regardless of release order.
                 let mut queued = queued.iter();
                 while let Some(q) = queued.next() {
+                    let (i, j) = q.event.coord();
+                    if (i, j) == self.coord {
+                        if q.event.is_release() {
+                            break;
+                        }
+                        continue;
+                    }
                     if q.event.is_press() {
                         // Elapsed ticks since this key entered the queue, compared against buffer window.
                         let press_tick = self.ticks.saturating_sub(q.since);
                         if press_tick < buffer {
                             continue;
                         }
-                        let (i, j) = q.event.coord();
                         let target = Event::Release(i, j);
                         if queued.clone().any(|q| q.event == target) {
                             return Some(WaitingAction::Hold);
@@ -639,8 +672,14 @@ impl<'a, T: std::fmt::Debug> WaitingState<'a, T> {
             HoldTapConfig::PermissiveHold => {
                 let mut queued = queued.iter();
                 while let Some(q) = queued.next() {
+                    let (i, j) = q.event.coord();
+                    if (i, j) == self.coord {
+                        if q.event.is_release() {
+                            break;
+                        }
+                        continue;
+                    }
                     if q.event.is_press() {
-                        let (i, j) = q.event.coord();
                         let target = Event::Release(i, j);
                         if queued.clone().any(|q| q.event == target) {
                             self.reason = Some(TapHoldReason::PermissiveHold);
@@ -955,7 +994,7 @@ impl<'a, T: std::fmt::Debug> WaitingState<'a, T> {
                 // and could result in an infinite loop, because
                 // the queue activating code falls back to top-level resolution order
                 // if the stored layer stack is empty.
-                let _ = action_queue.push_back(Some((coord, delay, action, Default::default())));
+                action_queue.push_back(Some((coord, delay, action, Default::default())));
             } else {
                 end -= 1;
                 // shrink from end until something is found, or have checked up to and including
@@ -969,12 +1008,7 @@ impl<'a, T: std::fmt::Debug> WaitingState<'a, T> {
                         .unwrap_or(0);
                     if let Some(action) = config.get_chord(chord_mask) {
                         let coord = get_coord_for_chord(chord_mask);
-                        let _ = action_queue.push_back(Some((
-                            coord,
-                            delay,
-                            action,
-                            Default::default(),
-                        )));
+                        action_queue.push_back(Some((coord, delay, action, Default::default())));
                         break;
                     }
                     end -= 1;
@@ -1154,14 +1188,24 @@ impl OneShotState {
         if self.keys.is_empty() {
             return (true, None);
         }
+        // A coordinate can legitimately appear in both `keys` (as the original
+        // activator) and `other_pressed_keys` (fix #2049): if the activator's
+        // physical key is re-pressed as a normal, non-oneshot key after the
+        // activating layer is gone, that press is registered in
+        // `other_pressed_keys`, but the activator coordinate still lingers in
+        // `keys` until the oneshot terminates. In that case the release must
+        // terminate the oneshot rather than be swallowed as an "activator
+        // release", so the `other_pressed_keys` check has to win over the
+        // `keys` membership check below.
+        if matches!(
+            self.end_config,
+            OneShotEndConfig::EndOnFirstRelease | OneShotEndConfig::EndOnFirstReleaseOrRepress
+        ) && self.other_pressed_keys.contains(&(i, j))
+        {
+            self.release_on_next_tick = true;
+            return (true, None);
+        }
         if !self.keys.contains(&(i, j)) {
-            if matches!(
-                self.end_config,
-                OneShotEndConfig::EndOnFirstRelease | OneShotEndConfig::EndOnFirstReleaseOrRepress
-            ) && self.other_pressed_keys.contains(&(i, j))
-            {
-                self.release_on_next_tick = true;
-            }
             (true, None)
         } else {
             // delay release for one shot keys
@@ -1173,6 +1217,10 @@ impl OneShotState {
         if !self.state_to_retain_on_release.contains(&state) {
             self.state_to_retain_on_release.push_back(state);
         }
+    }
+
+    fn osht_is_released(&self, coord: KCoord) -> bool {
+        self.released_keys.contains(&coord)
     }
 }
 
@@ -1274,8 +1322,8 @@ impl<'a, const C: usize, const R: usize, T: 'a + Copy + std::fmt::Debug> Layout<
             keys_to_suppress_for_one_cycle: Vec::new(),
             last_press_tracker: Default::default(),
             active_sequences: ArrayDeque::new(),
-            action_queue: ArrayDeque::new(),
-            custom_event_release_queue: ArrayDeque::new(),
+            action_queue: VecDeque::new(),
+            custom_event_release_queue: VecDeque::new(),
             rpt_action: None,
             historical_keys: History::new(),
             historical_inputs: History::new(),
@@ -1814,16 +1862,21 @@ impl<'a, const C: usize, const R: usize, T: 'a + Copy + std::fmt::Debug> Layout<
                                         },
                                     )
                             }
-                            LayerModifier { coord, value } => {
+                            LayerModifier {
+                                coord,
+                                value,
+                                flags,
+                            } => {
                                 // LayerModifier is a valid oneshot state,
                                 // may need to keep.
                                 *coord != (i, j)
-                                    || self.oneshot.state_to_retain_on_release.contains(
-                                        &OneShotRetainableState::Layer {
-                                            coord: *coord,
-                                            layer: *value as u16,
-                                        },
-                                    )
+                                    || flags.lmf_is_oneshot()
+                                        && self.oneshot.state_to_retain_on_release.contains(
+                                            &OneShotRetainableState::Layer {
+                                                coord: *coord,
+                                                layer: *value as u16,
+                                            },
+                                        )
                             }
                             // Everything else is not a valid oneshot state,
                             // if it falls on the same coordinate
@@ -2273,7 +2326,10 @@ impl<'a, const C: usize, const R: usize, T: 'a + Copy + std::fmt::Debug> Layout<
                 let _ = self.states.push(NormalKey {
                     coord,
                     keycode,
-                    flags: NormalKeyFlags(0),
+                    flags: NormalKeyFlags(match is_oneshot {
+                        false => 0,
+                        true => NORMAL_KEY_FLAG_IS_ONESHOT,
+                    }),
                 });
                 let mut oneshot_coords = ArrayDeque::new();
                 if !is_oneshot {
@@ -2333,7 +2389,7 @@ impl<'a, const C: usize, const R: usize, T: 'a + Copy + std::fmt::Debug> Layout<
                         // alongside it. But if the symbol or accented character is held down, key
                         // repeat works just fine.
                         flags: NormalKeyFlags(if is_oneshot {
-                            0
+                            NORMAL_KEY_FLAG_IS_ONESHOT
                         } else {
                             NORMAL_KEY_FLAG_CLEAR_ON_NEXT_ACTION
                         }),
@@ -2438,7 +2494,12 @@ impl<'a, const C: usize, const R: usize, T: 'a + Copy + std::fmt::Debug> Layout<
             }
             &Layer(value) => {
                 self.last_press_tracker.update_coord(coord);
-                let _ = self.states.push(LayerModifier { value, coord });
+                let flags = LayerModifierFlags::lmf_oneshot_flag(is_oneshot);
+                let _ = self.states.push(LayerModifier {
+                    value,
+                    coord,
+                    flags,
+                });
                 if !is_oneshot {
                     self.oneshot
                         .handle_press(OneShotHandlePressKey::Other(coord));
@@ -2523,7 +2584,17 @@ impl<'a, const C: usize, const R: usize, T: 'a + Copy + std::fmt::Debug> Layout<
             }
             Switch(sw) => {
                 let active_keys = self.states.iter().filter_map(State::keycode);
-                let active_coords = self.states.iter().filter_map(State::coord);
+                let active_coords = self.states.iter().filter_map(|s| {
+                    let coord = s.coord();
+                    match s.is_oneshot()
+                        && self
+                            .oneshot
+                            .osht_is_released(coord.expect("all oneshot have coords"))
+                    {
+                        false => coord,
+                        true => None,
+                    }
+                });
                 let historical_keys = self.historical_keys.iter_hevents();
                 let historical_coords = self.historical_inputs.iter_hevents();
                 let layers = self.trans_resolution_layer_order().into_iter();
@@ -4092,6 +4163,66 @@ mod test {
     }
 
     #[test]
+    fn one_shot_end_on_release_activator_repressed_on_other_layer() {
+        // Regression test for #2049.
+        //
+        // The one-shot activator's physical key is re-pressed as a normal key
+        // on a different layer (the activating layer is momentary and gone by
+        // then). The re-press's release must terminate the one-shot; before the
+        // fix it was swallowed as an "activator release" because the activator
+        // coordinate still lingered in `OneShotState::keys`, so the modifier
+        // leaked onto every subsequent keypress until the timeout.
+        //
+        // Layout:
+        //   (0,0): base -> momentary Layer(1) ("tab"),      nav -> Trans
+        //   (0,1): base -> k(A) ("d"),                      nav -> one-shot LShift
+        //   (0,2): base -> k(B) ("p"),                      nav -> Trans
+        static LAYERS: Layers<3, 1> = &[
+            [[Layer(1), k(A), k(B)]],
+            [[
+                Trans,
+                OneShot(&crate::action::OneShot {
+                    timeout: 100,
+                    action: &k(LShift),
+                    end_config: OneShotEndConfig::EndOnFirstRelease,
+                }),
+                Trans,
+            ]],
+        ];
+        let mut layout = Layout::new(LAYERS);
+
+        // Activate the one-shot from the nav layer, then leave that layer.
+        layout.event(Press(0, 0)); // hold "tab" -> nav layer
+        assert_eq!(CustomEvent::NoEvent, layout.tick());
+        layout.event(Press(0, 1)); // "d" on nav -> one-shot LShift
+        assert_eq!(CustomEvent::NoEvent, layout.tick());
+        assert_keys(&[LShift], layout.keycodes());
+        layout.event(Release(0, 1)); // activator release, swallowed while waiting
+        assert_eq!(CustomEvent::NoEvent, layout.tick());
+        assert_keys(&[LShift], layout.keycodes());
+        layout.event(Release(0, 0)); // release "tab" -> back to base layer
+        assert_eq!(CustomEvent::NoEvent, layout.tick());
+        assert_keys(&[LShift], layout.keycodes());
+
+        // Re-press the activator's physical key; on base it is a normal `A`.
+        layout.event(Press(0, 1));
+        assert_eq!(CustomEvent::NoEvent, layout.tick());
+        assert_keys(&[A, LShift], layout.keycodes());
+        // Releasing it must release both `A` and end the one-shot.
+        layout.event(Release(0, 1));
+        assert_eq!(CustomEvent::NoEvent, layout.tick());
+        assert_keys(&[], layout.keycodes());
+
+        // A subsequent, unrelated keypress must not carry the modifier.
+        layout.event(Press(0, 2)); // "p" -> B, no LShift
+        assert_eq!(CustomEvent::NoEvent, layout.tick());
+        assert_keys(&[B], layout.keycodes());
+        layout.event(Release(0, 2));
+        assert_eq!(CustomEvent::NoEvent, layout.tick());
+        assert_keys(&[], layout.keycodes());
+    }
+
+    #[test]
     fn one_shot_multi() {
         static LAYERS: Layers<4, 1> = &[
             [[
@@ -5643,5 +5774,54 @@ mod test {
         // Tap-dance resolution must not set tap or hold activated flags.
         assert!(layout.tap_hold_tracker.take_hold_activated().is_none());
         assert!(layout.tap_hold_tracker.take_tap_activated().is_none());
+    }
+
+    #[test]
+    fn multiple_custom_actions_not_truncated() {
+        const COUNT: i32 = 20;
+        static ACTIONS: &[Action<i32>] = &[
+            Action::Custom(0),
+            Action::Custom(1),
+            Action::Custom(2),
+            Action::Custom(3),
+            Action::Custom(4),
+            Action::Custom(5),
+            Action::Custom(6),
+            Action::Custom(7),
+            Action::Custom(8),
+            Action::Custom(9),
+            Action::Custom(10),
+            Action::Custom(11),
+            Action::Custom(12),
+            Action::Custom(13),
+            Action::Custom(14),
+            Action::Custom(15),
+            Action::Custom(16),
+            Action::Custom(17),
+            Action::Custom(18),
+            Action::Custom(19),
+        ];
+        static LAYERS: Layers<1, 1, i32> = &[[[MultipleActions(&ACTIONS)]]];
+
+        let mut layout = Layout::new(LAYERS);
+        layout.event(Press(0, 0));
+        let pressed: std::vec::Vec<i32> = (0..COUNT)
+            .map(|_| match layout.tick() {
+                CustomEvent::Press(&v) => v,
+                other => panic!("expected CustomEvent::Press, got {other:?}"),
+            })
+            .collect();
+        assert_eq!(pressed, (0..COUNT).collect::<std::vec::Vec<_>>());
+        assert_eq!(CustomEvent::NoEvent, layout.tick());
+
+        layout.event(Release(0, 0));
+        let released: std::vec::Vec<i32> = (0..COUNT)
+            .map(|_| match layout.tick() {
+                CustomEvent::Release(&v) => v,
+                other => panic!("expected CustomEvent::Release, got {other:?}"),
+            })
+            .collect();
+        assert_eq!(released, (0..COUNT).collect::<std::vec::Vec<_>>());
+        assert_eq!(CustomEvent::NoEvent, layout.tick());
     }
 }

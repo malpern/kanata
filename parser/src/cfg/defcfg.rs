@@ -133,6 +133,11 @@ impl Default for CfgOptionsGui {
     }
 }
 
+#[derive(Debug, Default, Clone)]
+pub struct CfgTcpOptions {
+    pub danger_tcp_allow_keylogging: bool,
+}
+
 #[derive(Debug)]
 pub struct CfgOptions {
     pub process_unmapped_keys: bool,
@@ -146,11 +151,13 @@ pub struct CfgOptions {
     pub managed_repeat_overrides: Vec<ManagedRepeatOverride>,
     pub start_alias: Option<String>,
     pub enable_cmd: bool,
+    pub tcp_opts: CfgTcpOptions,
     pub sequence_timeout: u16,
     pub sequence_input_mode: SequenceInputMode,
     pub sequence_backtrack_modcancel: bool,
     pub sequence_always_on: bool,
     pub log_layer_changes: bool,
+    pub log_layer_changes_name_only: bool,
     pub delegate_to_first_layer: bool,
     pub movemouse_inherit_accel_state: bool,
     pub movemouse_smooth_diagonals: bool,
@@ -199,11 +206,13 @@ impl Default for CfgOptions {
             managed_repeat_overrides: Vec::new(),
             start_alias: None,
             enable_cmd: false,
+            tcp_opts: Default::default(),
             sequence_timeout: 1000,
             sequence_input_mode: SequenceInputMode::HiddenSuppressed,
             sequence_backtrack_modcancel: true,
             sequence_always_on: false,
             log_layer_changes: true,
+            log_layer_changes_name_only: false,
             delegate_to_first_layer: false,
             movemouse_inherit_accel_state: false,
             movemouse_smooth_diagonals: false,
@@ -547,7 +556,10 @@ pub fn parse_defcfg(expr: &[SExpr]) -> Result<CfgOptions> {
                             let hwid_slice = hwid_vec.iter().copied().enumerate()
                                 .try_fold([0u8; HWID_ARR_SZ], |mut hwid, idx_byte| {
                                     let (i, b) = idx_byte;
-                                    if i > HWID_ARR_SZ {
+                                    // Valid indices are 0..HWID_ARR_SZ, so the first index equal
+                                    // to the length is already out of bounds; reject with `>=`
+                                    // (not `>`) to avoid indexing past the array and panicking.
+                                    if i >= HWID_ARR_SZ {
                                         bail_expr!(val, "{label} is too long; it should be up to {HWID_ARR_SZ} numbers [0,255]")
                                     }
                                     hwid[i] = b;
@@ -880,11 +892,21 @@ pub fn parse_defcfg(expr: &[SExpr]) -> Result<CfgOptions> {
                         cfg.start_alias = parse_defcfg_val_string(val, label)?
                     }
                     "danger-enable-cmd" => cfg.enable_cmd = parse_defcfg_val_bool(val, label)?,
+                    "danger-tcp-allow-keylogging" => {
+                        let allowed = parse_defcfg_val_bool(val, label)?;
+                        if allowed {
+                            log::warn!("DANGER! keylogging over TCP is enabled");
+                        }
+                        cfg.tcp_opts.danger_tcp_allow_keylogging = allowed;
+                    }
                     "sequence-backtrack-modcancel" => {
                         cfg.sequence_backtrack_modcancel = parse_defcfg_val_bool(val, label)?
                     }
                     "log-layer-changes" => {
                         cfg.log_layer_changes = parse_defcfg_val_bool(val, label)?
+                    }
+                    "log-layer-changes-name-only" => {
+                        cfg.log_layer_changes_name_only = parse_defcfg_val_bool(val, label)?
                     }
                     "delegate-to-first-layer" => {
                         cfg.delegate_to_first_layer = parse_defcfg_val_bool(val, label)?;
@@ -1112,7 +1134,7 @@ fn sexpr_to_list_or_err<'a>(expr: &'a SExpr, label: &str) -> Result<&'a [SExpr]>
     all(feature = "interception_driver", target_os = "windows"),
     target_os = "unknown"
 ))]
-fn sexpr_to_hwids_vec(
+pub(crate) fn sexpr_to_hwids_vec(
     val: &SExpr,
     label: &str,
     entry_label: &str,
@@ -1133,7 +1155,10 @@ fn sexpr_to_hwids_vec(
         let hwid_slice = hwid_vec.iter().copied().enumerate()
             .try_fold([0u8; HWID_ARR_SZ], |mut hwid, idx_byte| {
                 let (i, b) = idx_byte;
-                if i > HWID_ARR_SZ {
+                // Valid indices are 0..HWID_ARR_SZ, so the first index equal to the
+                // length is already out of bounds; reject with `>=` (not `>`) to
+                // avoid indexing past the array and panicking.
+                if i >= HWID_ARR_SZ {
                     bail_expr!(hwid_expr, "entry in {label} is too long; it should be up to {HWID_ARR_SZ} 8-bit unsigned integers")
                 }
                 hwid[i] = b;

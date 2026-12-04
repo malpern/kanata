@@ -1,5 +1,8 @@
 name: cargo-checks
 
+permissions:
+  contents: read
+
 on:
   push:
     branches: [ "main" ]
@@ -73,6 +76,8 @@ jobs:
         shared-key: "persist-cross-job"
         workspaces: ./
     - run: rustup component add clippy
+    - name: Install libudev
+      run: sudo apt-get update && sudo apt-get install -y libudev-dev
 
     - name: Run tests no features
       run: cargo test --all --no-default-features

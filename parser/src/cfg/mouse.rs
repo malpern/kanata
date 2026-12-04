@@ -7,6 +7,7 @@ pub(crate) fn parse_distance(expr: &SExpr, s: &ParserState, label: &str) -> Resu
     expr.atom(s.vars())
         .map(str::parse::<u16>)
         .and_then(|d| d.ok())
+        .filter(|&dist| (1..=30000).contains(&dist))
         .ok_or_else(|| anyhow_expr!(expr, "{label} must be 1-30000"))
 }
 
@@ -130,13 +131,27 @@ pub(crate) fn parse_move_mouse_speed(
     custom(CustomAction::MoveMouseSpeed { speed }, &s.a)
 }
 
+pub(crate) fn parse_mousewheel_speed(
+    ac_params: &[SExpr],
+    s: &ParserState,
+) -> Result<&'static KanataAction> {
+    if ac_params.len() != 1 {
+        bail!(
+            "mousewheel-speed expects one parameter, found {}\n<speed scaling % (1-65535)>",
+            ac_params.len()
+        );
+    }
+    let speed = parse_non_zero_u16(&ac_params[0], s, "speed scaling %")?;
+    custom(CustomAction::MouseWheelSpeed { speed }, &s.a)
+}
+
 pub(crate) fn parse_set_mouse(
     ac_params: &[SExpr],
     s: &ParserState,
 ) -> Result<&'static KanataAction> {
     if ac_params.len() != 2 {
         bail!(
-            "movemouse-accel expects two parameters, found {}: <x> <y>",
+            "setmouse expects two parameters, found {}: <x> <y>",
             ac_params.len()
         );
     }

@@ -6,6 +6,27 @@
 use serde::{Deserialize, Serialize};
 use std::str::FromStr;
 
+pub const LAYER_CHANGE: &str = "LayerChange";
+pub const HOLD_ACTIVATED: &str = "HoldActivated";
+pub const TAP_ACTIVATED: &str = "TapActivated";
+pub const MESSAGE_PUSH: &str = "MessagePush";
+pub const CONFIG_FILE_RELOAD: &str = "ConfigFileReload";
+pub const KEY_INPUT: &str = "KeyInput";
+pub const CHORD_RESOLVED: &str = "ChordResolved";
+pub const TAP_DANCE_RESOLVED: &str = "TapDanceResolved";
+pub const INPUT_GRAB: &str = "InputGrab";
+pub const VALID_SUBSCRIBE_OPTIONS: [&str; 9] = [
+    LAYER_CHANGE,
+    HOLD_ACTIVATED,
+    TAP_ACTIVATED,
+    MESSAGE_PUSH,
+    CONFIG_FILE_RELOAD,
+    KEY_INPUT,
+    CHORD_RESOLVED,
+    TAP_DANCE_RESOLVED,
+    INPUT_GRAB,
+];
+
 /// Messages sent from the server to connected clients.
 #[derive(Debug, Serialize, Deserialize)]
 pub enum ServerMessage {
@@ -119,6 +140,15 @@ pub enum LiveKeyAction {
     Repeat,
 }
 
+/// Returns true if the subscribe option logs user typing over TCP
+/// and returns false otherwise.
+pub fn subscribe_option_is_keylogging(opt: &str) -> bool {
+    matches!(
+        opt,
+        TAP_ACTIVATED | HOLD_ACTIVATED | KEY_INPUT | CHORD_RESOLVED | TAP_DANCE_RESOLVED
+    )
+}
+
 #[derive(Serialize, Deserialize, Debug)]
 #[serde(tag = "status")]
 pub enum ServerResponse {
@@ -145,6 +175,7 @@ impl ServerMessage {
 /// Messages sent from clients to the server.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ClientMessage {
+    Subscribe(Vec<String>),
     ChangeLayer {
         new: String,
     },
@@ -389,6 +420,23 @@ mod tests {
         };
         let json = serde_json::to_string(&msg).unwrap();
         assert_eq!(json, r#"{"TapActivated":{"key":"a"}}"#);
+    }
+
+    #[test]
+    fn test_subscribe_json_format() {
+        let msg =
+            ClientMessage::Subscribe(vec![LAYER_CHANGE.to_string(), HOLD_ACTIVATED.to_string()]);
+        let json = serde_json::to_string(&msg).unwrap();
+        assert_eq!(json, r#"{"Subscribe":["LayerChange","HoldActivated"]}"#);
+        match serde_json::from_str(&json).unwrap() {
+            ClientMessage::Subscribe(options) => {
+                assert_eq!(
+                    options,
+                    vec![LAYER_CHANGE.to_string(), HOLD_ACTIVATED.to_string()]
+                );
+            }
+            _ => panic!("Expected Subscribe"),
+        }
     }
 
     #[test]
