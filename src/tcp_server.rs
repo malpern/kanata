@@ -921,7 +921,7 @@ fn serve_commands(
                     }
                     ClientMessage::RequestCapsWord {} => {
                         let active = kanata.lock().caps_word.is_some();
-                        let msg = ServerMessage::CapsWordChanged { active };
+                        let msg = ServerMessage::CapsWordState { active };
                         if let Err(err) = stream.write_all(&msg.as_bytes()) {
                             log::error!("Error writing response to RequestCapsWord: {err}")
                         }

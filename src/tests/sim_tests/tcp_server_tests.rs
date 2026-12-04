@@ -357,7 +357,7 @@ fn caps_word_state_is_answered_on_request_and_notified_only_when_subscribed() {
         .expect("terminate caps word request");
     let mut line = String::new();
     reader.read_line(&mut line).expect("caps word response");
-    assert_eq!(line.trim(), r#"{"CapsWordChanged":{"active":false}}"#);
+    assert_eq!(line.trim(), r#"{"CapsWordState":{"active":false}}"#);
 
     notification_tx
         .send(ServerMessage::CapsWordChanged { active: true })

@@ -137,6 +137,10 @@ pub enum ServerMessage {
     CapsWordChanged {
         active: bool,
     },
+    /// Reply to `ClientMessage::RequestCapsWord`.
+    CapsWordState {
+        active: bool,
+    },
 }
 
 /// Action type for KeyInput events.
@@ -201,7 +205,7 @@ pub enum ClientMessage {
     /// back to its own detection).
     RequestInputGrab {},
     /// Request whether Caps Word is on now. The response is a
-    /// `ServerMessage::CapsWordChanged`, so a client that connects while Caps
+    /// `ServerMessage::CapsWordState`, so a client that connects while Caps
     /// Word is on does not have to wait for its next change.
     RequestCapsWord {},
     ActOnFakeKey {

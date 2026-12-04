@@ -211,7 +211,7 @@ fn execute(
         MsgCommand::CapsWord => {
             conn.send(&ClientMessage::RequestCapsWord {})?;
             let (line, active) = conn.wait_for(|r| match r {
-                Reply::Message(ServerMessage::CapsWordChanged { active }) => Some(active),
+                Reply::Message(ServerMessage::CapsWordState { active }) => Some(active),
                 _ => None,
             })?;
             output(out, output_format, &line, &[format!("active: {active}")])?;
