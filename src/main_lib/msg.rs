@@ -49,6 +49,8 @@ enum MsgCommand {
     ListFakeKeys,
     /// Print whether kanata holds its input devices, then the grabbed device names.
     InputGrab,
+    /// Print whether Caps Word is on.
+    CapsWord,
     /// Act on a virtual key. Fails if the key does not exist.
     ActOnFakeKey {
         name: String,
@@ -205,6 +207,14 @@ fn execute(
                 _ => None,
             })?;
             output(out, output_format, &line, &lines)?;
+        }
+        MsgCommand::CapsWord => {
+            conn.send(&ClientMessage::RequestCapsWord {})?;
+            let (line, active) = conn.wait_for(|r| match r {
+                Reply::Message(ServerMessage::CapsWordChanged { active }) => Some(active),
+                _ => None,
+            })?;
+            output(out, output_format, &line, &[format!("active: {active}")])?;
         }
         MsgCommand::ListFakeKeys => {
             conn.send(&ClientMessage::RequestFakeKeyNames {})?;
@@ -537,6 +547,7 @@ mod tests {
                 }
                 ClientMessage::Hello {} => MsgCommand::Hello,
                 ClientMessage::RequestInputGrab {} => MsgCommand::InputGrab,
+                ClientMessage::RequestCapsWord {} => MsgCommand::CapsWord,
             }
         }
         let msg = to_msg_command(ClientMessage::Hello {});
