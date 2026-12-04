@@ -22,24 +22,34 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::time::Duration;
 
 #[cfg(feature = "tcp_server")]
-const LAYER_CHANGE_SUBSCRIPTION: u8 = 1 << 0;
+const LAYER_CHANGE_SUBSCRIPTION: u16 = 1 << 0;
 #[cfg(feature = "tcp_server")]
-const HOLD_ACTIVATED_SUBSCRIPTION: u8 = 1 << 1;
+const HOLD_ACTIVATED_SUBSCRIPTION: u16 = 1 << 1;
 #[cfg(feature = "tcp_server")]
-const TAP_ACTIVATED_SUBSCRIPTION: u8 = 1 << 2;
+const TAP_ACTIVATED_SUBSCRIPTION: u16 = 1 << 2;
 #[cfg(feature = "tcp_server")]
-const MESSAGE_PUSH_SUBSCRIPTION: u8 = 1 << 3;
+const MESSAGE_PUSH_SUBSCRIPTION: u16 = 1 << 3;
 #[cfg(feature = "tcp_server")]
-const CONFIG_FILE_RELOAD_SUBSCRIPTION: u8 = 1 << 4;
+const CONFIG_FILE_RELOAD_SUBSCRIPTION: u16 = 1 << 4;
 #[cfg(feature = "tcp_server")]
-const DEFAULT_SUBSCRIPTIONS: u8 =
-    LAYER_CHANGE_SUBSCRIPTION | MESSAGE_PUSH_SUBSCRIPTION | CONFIG_FILE_RELOAD_SUBSCRIPTION;
+const KEY_INPUT_SUBSCRIPTION: u16 = 1 << 5;
+#[cfg(feature = "tcp_server")]
+const CHORD_RESOLVED_SUBSCRIPTION: u16 = 1 << 6;
+#[cfg(feature = "tcp_server")]
+const TAP_DANCE_RESOLVED_SUBSCRIPTION: u16 = 1 << 7;
+#[cfg(feature = "tcp_server")]
+const INPUT_GRAB_SUBSCRIPTION: u16 = 1 << 8;
+#[cfg(feature = "tcp_server")]
+const DEFAULT_SUBSCRIPTIONS: u16 = LAYER_CHANGE_SUBSCRIPTION
+    | MESSAGE_PUSH_SUBSCRIPTION
+    | CONFIG_FILE_RELOAD_SUBSCRIPTION
+    | INPUT_GRAB_SUBSCRIPTION;
 
 /// A client's notification stream and the events it subscribed to.
 #[cfg(feature = "tcp_server")]
 pub struct Connection {
     pub stream: ClientStream,
-    subscriptions: u8,
+    subscriptions: u16,
 }
 
 #[cfg(feature = "tcp_server")]
@@ -60,6 +70,10 @@ impl Connection {
                 TAP_ACTIVATED => TAP_ACTIVATED_SUBSCRIPTION,
                 MESSAGE_PUSH => MESSAGE_PUSH_SUBSCRIPTION,
                 CONFIG_FILE_RELOAD => CONFIG_FILE_RELOAD_SUBSCRIPTION,
+                KEY_INPUT => KEY_INPUT_SUBSCRIPTION,
+                CHORD_RESOLVED => CHORD_RESOLVED_SUBSCRIPTION,
+                TAP_DANCE_RESOLVED => TAP_DANCE_RESOLVED_SUBSCRIPTION,
+                INPUT_GRAB => INPUT_GRAB_SUBSCRIPTION,
                 _ => {
                     return Err(format!(
                         "unknown subscription option {option:?}; valid options: {}",
@@ -79,6 +93,10 @@ impl Connection {
             ServerMessage::TapActivated { .. } => TAP_ACTIVATED_SUBSCRIPTION,
             ServerMessage::MessagePush { .. } => MESSAGE_PUSH_SUBSCRIPTION,
             ServerMessage::ConfigFileReload { .. } => CONFIG_FILE_RELOAD_SUBSCRIPTION,
+            ServerMessage::KeyInput { .. } => KEY_INPUT_SUBSCRIPTION,
+            ServerMessage::ChordResolved { .. } => CHORD_RESOLVED_SUBSCRIPTION,
+            ServerMessage::TapDanceResolved { .. } => TAP_DANCE_RESOLVED_SUBSCRIPTION,
+            ServerMessage::InputGrab { .. } => INPUT_GRAB_SUBSCRIPTION,
             _ => return false,
         };
         self.subscriptions & subscription != 0
