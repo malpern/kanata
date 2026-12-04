@@ -102,3 +102,58 @@ fn caps_word_custom_toggle_does_toggle() {
         result
     );
 }
+
+#[cfg(feature = "tcp_server")]
+#[test]
+fn caps_word_reports_on_and_off_to_clients() {
+    use kanata_tcp_protocol::ServerMessage;
+
+    init_log();
+    let _lk = match CFG_PARSE_LOCK.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    let mut k = Kanata::new_from_str(CFG, Default::default()).expect("failed to parse cfg");
+    let (tx, rx) = std::sync::mpsc::sync_channel(64);
+    let tx = Some(tx);
+    let press = |k: &mut Kanata, key: &str, value: KeyValue| {
+        k.handle_input_event(&KeyEvent::new(str_to_oscode(key).unwrap(), value))
+            .unwrap();
+        for _ in 0..5 {
+            let _ = k.tick_ms(1, &tx);
+        }
+    };
+    let reported = |rx: &std::sync::mpsc::Receiver<ServerMessage>| -> Vec<bool> {
+        rx.try_iter()
+            .filter_map(|m| match m {
+                ServerMessage::CapsWordChanged { active } => Some(active),
+                _ => None,
+            })
+            .collect()
+    };
+
+    // Turned on by the trigger, kept on by a listed key, ended by an unlisted one.
+    press(&mut k, "0", KeyValue::Press);
+    press(&mut k, "0", KeyValue::Release);
+    press(&mut k, "a", KeyValue::Press);
+    press(&mut k, "a", KeyValue::Release);
+    assert_eq!(vec![true], reported(&rx));
+    press(&mut k, "1", KeyValue::Press);
+    press(&mut k, "1", KeyValue::Release);
+    assert_eq!(vec![false], reported(&rx));
+
+    // Ended by its timeout.
+    press(&mut k, "0", KeyValue::Press);
+    press(&mut k, "0", KeyValue::Release);
+    for _ in 0..300 {
+        let _ = k.tick_ms(1, &tx);
+    }
+    assert_eq!(vec![true, false], reported(&rx));
+
+    // Ended early by pressing the toggle again.
+    press(&mut k, "0", KeyValue::Press);
+    press(&mut k, "0", KeyValue::Release);
+    press(&mut k, "0", KeyValue::Press);
+    press(&mut k, "0", KeyValue::Release);
+    assert_eq!(vec![true, false], reported(&rx));
+}
