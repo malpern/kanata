@@ -40,6 +40,8 @@ const TAP_DANCE_RESOLVED_SUBSCRIPTION: u16 = 1 << 7;
 #[cfg(feature = "tcp_server")]
 const INPUT_GRAB_SUBSCRIPTION: u16 = 1 << 8;
 #[cfg(feature = "tcp_server")]
+const CAPS_WORD_CHANGED_SUBSCRIPTION: u16 = 1 << 9;
+#[cfg(feature = "tcp_server")]
 const DEFAULT_SUBSCRIPTIONS: u16 = LAYER_CHANGE_SUBSCRIPTION
     | MESSAGE_PUSH_SUBSCRIPTION
     | CONFIG_FILE_RELOAD_SUBSCRIPTION
@@ -74,6 +76,7 @@ impl Connection {
                 CHORD_RESOLVED => CHORD_RESOLVED_SUBSCRIPTION,
                 TAP_DANCE_RESOLVED => TAP_DANCE_RESOLVED_SUBSCRIPTION,
                 INPUT_GRAB => INPUT_GRAB_SUBSCRIPTION,
+                CAPS_WORD_CHANGED => CAPS_WORD_CHANGED_SUBSCRIPTION,
                 _ => {
                     return Err(format!(
                         "unknown subscription option {option:?}; valid options: {}",
@@ -97,6 +100,7 @@ impl Connection {
             ServerMessage::ChordResolved { .. } => CHORD_RESOLVED_SUBSCRIPTION,
             ServerMessage::TapDanceResolved { .. } => TAP_DANCE_RESOLVED_SUBSCRIPTION,
             ServerMessage::InputGrab { .. } => INPUT_GRAB_SUBSCRIPTION,
+            ServerMessage::CapsWordChanged { .. } => CAPS_WORD_CHANGED_SUBSCRIPTION,
             _ => return false,
         };
         self.subscriptions & subscription != 0
@@ -934,6 +938,7 @@ fn serve_commands(
                             "subscribe".to_string(),
                             "key-input".to_string(),
                             "input-grab".to_string(),
+                            "caps-word-changed".to_string(),
                         ];
                         if policy.restrict_commands {
                             capabilities.retain(|capability| capability != "set-mouse");
