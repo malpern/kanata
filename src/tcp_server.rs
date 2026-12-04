@@ -919,6 +919,13 @@ fn serve_commands(
                             }
                         }
                     }
+                    ClientMessage::RequestCapsWord {} => {
+                        let active = kanata.lock().caps_word.is_some();
+                        let msg = ServerMessage::CapsWordState { active };
+                        if let Err(err) = stream.write_all(&msg.as_bytes()) {
+                            log::error!("Error writing response to RequestCapsWord: {err}")
+                        }
+                    }
                     // New command: Hello - capability detection
                     ClientMessage::Hello {} => {
                         let version = env!("CARGO_PKG_VERSION").to_string();
@@ -939,6 +946,7 @@ fn serve_commands(
                             "key-input".to_string(),
                             "input-grab".to_string(),
                             "caps-word-changed".to_string(),
+                            "request-caps-word".to_string(),
                         ];
                         if policy.restrict_commands {
                             capabilities.retain(|capability| capability != "set-mouse");

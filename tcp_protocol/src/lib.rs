@@ -137,6 +137,10 @@ pub enum ServerMessage {
     CapsWordChanged {
         active: bool,
     },
+    /// Reply to `ClientMessage::RequestCapsWord`.
+    CapsWordState {
+        active: bool,
+    },
 }
 
 /// Action type for KeyInput events.
@@ -200,6 +204,10 @@ pub enum ClientMessage {
     /// resolved (nothing cached), the server sends no response (the client falls
     /// back to its own detection).
     RequestInputGrab {},
+    /// Request whether Caps Word is on now. The response is a
+    /// `ServerMessage::CapsWordState`, so a client that connects while Caps
+    /// Word is on does not have to wait for its next change.
+    RequestCapsWord {},
     ActOnFakeKey {
         name: String,
         action: FakeKeyActionMessage,
@@ -333,6 +341,17 @@ mod tests {
 
         let json = r#"{"ActOnFakeKey":{"name":"test","action":"Tap"}}"#;
         let _msg: ClientMessage = serde_json::from_str(json).unwrap();
+    }
+
+    #[test]
+    fn test_request_caps_word_round_trip() {
+        let json = r#"{"RequestCapsWord":{}}"#;
+        let msg: ClientMessage = serde_json::from_str(json).unwrap();
+        assert!(matches!(msg, ClientMessage::RequestCapsWord {}));
+        assert_eq!(
+            serde_json::to_string(&ClientMessage::RequestCapsWord {}).unwrap(),
+            json
+        );
     }
 
     #[test]
