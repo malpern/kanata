@@ -371,6 +371,9 @@ pub struct Kanata {
     tcp_server_address: Option<SocketAddrWrapper>,
     #[cfg(feature = "tcp_server")]
     danger_tcp_allow_keylogging: bool,
+    /// Set by an embedder that authenticates its own control clients; survives reloads.
+    #[cfg(feature = "tcp_server")]
+    host_allows_keylogging: bool,
     #[cfg(all(target_os = "windows", feature = "gui"))]
     /// Various GUI-related options.
     pub gui_opts: CfgOptionsGui,
@@ -661,6 +664,8 @@ impl Kanata {
             tcp_server_address: args.tcp_server_address.clone(),
             #[cfg(feature = "tcp_server")]
             danger_tcp_allow_keylogging: cfg.options.tcp_opts.danger_tcp_allow_keylogging,
+            #[cfg(feature = "tcp_server")]
+            host_allows_keylogging: false,
             #[cfg(all(target_os = "windows", feature = "gui"))]
             gui_opts: cfg.options.gui_opts,
             allow_hardware_repeat: if cfg.options.managed_repeat {
@@ -854,6 +859,8 @@ impl Kanata {
             tcp_server_address: None,
             #[cfg(feature = "tcp_server")]
             danger_tcp_allow_keylogging: cfg.options.tcp_opts.danger_tcp_allow_keylogging,
+            #[cfg(feature = "tcp_server")]
+            host_allows_keylogging: false,
             #[cfg(all(target_os = "windows", feature = "gui"))]
             gui_opts: cfg.options.gui_opts,
             allow_hardware_repeat: if cfg.options.managed_repeat {
@@ -928,7 +935,15 @@ impl Kanata {
 
     #[cfg(feature = "tcp_server")]
     pub fn allows_keylogging(&self) -> bool {
-        self.danger_tcp_allow_keylogging
+        self.danger_tcp_allow_keylogging || self.host_allows_keylogging
+    }
+
+    /// Allow events that reveal typing (key input, tap-hold, chord and tap-dance
+    /// resolution) without `danger-tcp-allow-keylogging` in the config. For an
+    /// embedder whose control channel admits only clients it has authenticated.
+    #[cfg(feature = "tcp_server")]
+    pub fn set_host_allows_keylogging(&mut self, allow: bool) {
+        self.host_allows_keylogging = allow;
     }
 
     pub(crate) fn do_live_reload(&mut self, _tx: &Option<Sender<ServerMessage>>) -> Result<()> {
@@ -1271,13 +1286,10 @@ impl Kanata {
     /// Skips WakeUp ticks and reserved keys. Feature-gated to tcp_server only.
     #[cfg(feature = "tcp_server")]
     fn emit_key_input(&self, kev: &KeyEvent, tx: &Option<Sender<ServerMessage>>) {
-        log::debug!(
-            "[KeyInput] code={:?} value={:?} tx_present={}",
-            kev.code,
-            kev.value,
-            tx.is_some()
-        );
-        if kev.value == KeyValue::WakeUp || kev.code == OsCode::KEY_RESERVED {
+        if !self.allows_keylogging()
+            || kev.value == KeyValue::WakeUp
+            || kev.code == OsCode::KEY_RESERVED
+        {
             return;
         }
         if let Some(tx) = tx {
@@ -1296,7 +1308,7 @@ impl Kanata {
             }) {
                 log::warn!("[KeyInput] drop: channel full or disconnected: {e}");
             } else {
-                log::info!(
+                log::trace!(
                     "[KeyInput] sent key={} action={:?} t={}",
                     key_name,
                     action,
@@ -1680,12 +1692,14 @@ impl Kanata {
     /// Returns whether live reload was requested.
     fn handle_keystate_changes(&mut self, _tx: &Option<Sender<ServerMessage>>) -> Result<bool> {
         #[cfg(feature = "tcp_server")]
+        let allow_keylogging = self.allows_keylogging();
+        #[cfg(feature = "tcp_server")]
         let layer_info = &self.layer_info;
         let layout = self.layout.bm();
         let custom_event = layout.tick();
 
         #[cfg(feature = "tcp_server")]
-        if self.danger_tcp_allow_keylogging {
+        if allow_keylogging {
             let key_name = |key_pos| {
                 if key_pos < KEY_MAX {
                     let osc = OsCode::from(key_pos);
@@ -1739,7 +1753,8 @@ impl Kanata {
             }
         }
         #[cfg(feature = "tcp_server")]
-        if let Some(chord_info) = layout.chord_tap_dance_tracker.take_chord_resolved()
+        if allow_keylogging
+            && let Some(chord_info) = layout.chord_tap_dance_tracker.take_chord_resolved()
             && let Some(tx) = _tx
         {
             let keys = chord_info
@@ -1760,7 +1775,8 @@ impl Kanata {
             }
         }
         #[cfg(feature = "tcp_server")]
-        if let Some(td_info) = layout.chord_tap_dance_tracker.take_tap_dance_resolved()
+        if allow_keylogging
+            && let Some(td_info) = layout.chord_tap_dance_tracker.take_tap_dance_resolved()
             && td_info.coord.0 == NORMAL_KEY_ROW
             && let Some(tx) = _tx
         {
@@ -3513,11 +3529,12 @@ pub fn clean_state(kanata: &Arc<Mutex<Kanata>>, tick: u128) -> Result<()> {
     // rather than from the OS hook — so the sweep below cannot reach a control
     // a pad is holding. Release those from the engine that does know.
     {
-        let mut edges = Vec::new();
+        let k = &mut *k;
+        k.gamepad_triggered_edges.clear();
         if let Some(gamepad) = &mut k.gamepad {
-            gamepad.release_all(&mut edges);
+            gamepad.release_all(&mut k.gamepad_triggered_edges);
         }
-        k.apply_gamepad_edges(&edges)?;
+        k.apply_gamepad_edges()?;
     }
     k.tick_ms(tick, &None)?;
     #[cfg(not(any(target_os = "linux", target_os = "android")))]

@@ -11,12 +11,20 @@ pub const HOLD_ACTIVATED: &str = "HoldActivated";
 pub const TAP_ACTIVATED: &str = "TapActivated";
 pub const MESSAGE_PUSH: &str = "MessagePush";
 pub const CONFIG_FILE_RELOAD: &str = "ConfigFileReload";
-pub const VALID_SUBSCRIBE_OPTIONS: [&str; 5] = [
+pub const KEY_INPUT: &str = "KeyInput";
+pub const CHORD_RESOLVED: &str = "ChordResolved";
+pub const TAP_DANCE_RESOLVED: &str = "TapDanceResolved";
+pub const INPUT_GRAB: &str = "InputGrab";
+pub const VALID_SUBSCRIBE_OPTIONS: [&str; 9] = [
     LAYER_CHANGE,
     HOLD_ACTIVATED,
     TAP_ACTIVATED,
     MESSAGE_PUSH,
     CONFIG_FILE_RELOAD,
+    KEY_INPUT,
+    CHORD_RESOLVED,
+    TAP_DANCE_RESOLVED,
+    INPUT_GRAB,
 ];
 
 /// Messages sent from the server to connected clients.
@@ -135,7 +143,10 @@ pub enum LiveKeyAction {
 /// Returns true if the subscribe option logs user typing over TCP
 /// and returns false otherwise.
 pub fn subscribe_option_is_keylogging(opt: &str) -> bool {
-    matches!(opt, TAP_ACTIVATED | HOLD_ACTIVATED)
+    matches!(
+        opt,
+        TAP_ACTIVATED | HOLD_ACTIVATED | KEY_INPUT | CHORD_RESOLVED | TAP_DANCE_RESOLVED
+    )
 }
 
 #[derive(Serialize, Deserialize, Debug)]
