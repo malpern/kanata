@@ -317,6 +317,8 @@ pub struct Kanata {
     log_layer_changes_name_only: bool,
     /// Tracks the caps-word state. Is Some(...) if caps-word is active and None otherwise.
     pub caps_word: Option<CapsWordState>,
+    /// Caps Word state last reported to clients.
+    prev_caps_word: bool,
     /// Config items from `defcfg`.
     #[cfg(any(target_os = "linux", target_os = "android"))]
     pub x11_repeat_rate: Option<KeyRepeatSettings>,
@@ -631,6 +633,7 @@ impl Kanata {
                 .unwrap_or(cfg.options.log_layer_changes),
             log_layer_changes_name_only: cfg.options.log_layer_changes_name_only,
             caps_word: None,
+            prev_caps_word: false,
             movemouse_smooth_diagonals: cfg.options.movemouse_smooth_diagonals,
             override_release_on_activation: cfg.options.override_release_on_activation,
             movemouse_inherit_accel_state: cfg.options.movemouse_inherit_accel_state,
@@ -826,6 +829,7 @@ impl Kanata {
                 .unwrap_or(cfg.options.log_layer_changes),
             log_layer_changes_name_only: cfg.options.log_layer_changes_name_only,
             caps_word: None,
+            prev_caps_word: false,
             movemouse_smooth_diagonals: cfg.options.movemouse_smooth_diagonals,
             override_release_on_activation: cfg.options.override_release_on_activation,
             movemouse_inherit_accel_state: cfg.options.movemouse_inherit_accel_state,
@@ -2636,6 +2640,7 @@ impl Kanata {
         };
 
         self.check_handle_layer_change(_tx);
+        self.check_handle_caps_word_change(_tx);
         self.check_release_non_physical_shift()?;
         Ok(live_reload_requested)
     }
@@ -2774,6 +2779,20 @@ impl Kanata {
             }
             #[cfg(all(target_os = "windows", feature = "gui"))]
             send_gui_notice();
+        }
+    }
+
+    fn check_handle_caps_word_change(&mut self, _tx: &Option<Sender<ServerMessage>>) {
+        let active = self.caps_word.is_some();
+        if active == self.prev_caps_word {
+            return;
+        }
+        self.prev_caps_word = active;
+        #[cfg(feature = "tcp_server")]
+        if let Some(tx) = _tx
+            && let Err(error) = tx.try_send(ServerMessage::CapsWordChanged { active })
+        {
+            log::error!("could not send event notification: {}", error);
         }
     }
 

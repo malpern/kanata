@@ -15,7 +15,8 @@ pub const KEY_INPUT: &str = "KeyInput";
 pub const CHORD_RESOLVED: &str = "ChordResolved";
 pub const TAP_DANCE_RESOLVED: &str = "TapDanceResolved";
 pub const INPUT_GRAB: &str = "InputGrab";
-pub const VALID_SUBSCRIBE_OPTIONS: [&str; 9] = [
+pub const CAPS_WORD_CHANGED: &str = "CapsWordChanged";
+pub const VALID_SUBSCRIBE_OPTIONS: [&str; 10] = [
     LAYER_CHANGE,
     HOLD_ACTIVATED,
     TAP_ACTIVATED,
@@ -25,6 +26,7 @@ pub const VALID_SUBSCRIBE_OPTIONS: [&str; 9] = [
     CHORD_RESOLVED,
     TAP_DANCE_RESOLVED,
     INPUT_GRAB,
+    CAPS_WORD_CHANGED,
 ];
 
 /// Messages sent from the server to connected clients.
@@ -129,6 +131,11 @@ pub enum ServerMessage {
         devices: Vec<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
+    },
+    /// Sent when Caps Word turns on or off, whether by its trigger, a key
+    /// that ends it, or its timeout.
+    CapsWordChanged {
+        active: bool,
     },
 }
 
@@ -555,6 +562,13 @@ mod tests {
         };
         let json = serde_json::to_string(&msg).unwrap();
         assert_eq!(json, r#"{"InputGrab":{"active":false,"devices":[]}}"#);
+    }
+
+    #[test]
+    fn test_caps_word_changed_json_format() {
+        let json = serde_json::to_string(&ServerMessage::CapsWordChanged { active: true }).unwrap();
+        assert_eq!(json, r#"{"CapsWordChanged":{"active":true}}"#);
+        assert!(!subscribe_option_is_keylogging(CAPS_WORD_CHANGED));
     }
 
     #[test]
