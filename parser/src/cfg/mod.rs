@@ -664,9 +664,11 @@ pub fn parse_cfg_raw_string(
         )
     }
     let (mut mapped_keys, mapping_order) = parse_defsrc(src_expr, &cfg)?;
+    // Controller inputs in defsrc have positions past the OS key codes; they are
+    // not keys a host can see, so they are left out.
     let source_keys = mapping_order
         .iter()
-        .map(|key| OsCode::try_from(*key).expect("parsed defsrc key"))
+        .filter_map(|key| OsCode::try_from(*key).ok())
         .collect();
 
     if let Some(spanned) = spanned_root_exprs

@@ -8,8 +8,8 @@ use std::time::{Duration, Instant};
 use parking_lot::Mutex;
 
 use kanata_tcp_protocol::{
-    CONFIG_FILE_RELOAD, ClientMessage, HOLD_ACTIVATED, LAYER_CHANGE, MESSAGE_PUSH, ServerMessage,
-    TAP_ACTIVATED,
+    CHORD_RESOLVED, CONFIG_FILE_RELOAD, ClientMessage, HOLD_ACTIVATED, INPUT_GRAB, KEY_INPUT,
+    LAYER_CHANGE, LiveKeyAction, MESSAGE_PUSH, ServerMessage, TAP_ACTIVATED, TAP_DANCE_RESOLVED,
 };
 
 use crate::{Kanata, TcpServer};
@@ -151,10 +151,16 @@ fn tcp_notifications_default_excludes_tap_hold_events() {
         .send(ServerMessage::LayerChange { new: "base".into() })
         .expect("send layer change");
     notification_tx
-        .send(ServerMessage::HoldActivated { key: "a".into() })
+        .send(ServerMessage::HoldActivated {
+            key: "a".into(),
+            reason: None,
+        })
         .expect("send hold activation");
     notification_tx
-        .send(ServerMessage::TapActivated { key: "a".into() })
+        .send(ServerMessage::TapActivated {
+            key: "a".into(),
+            reason: None,
+        })
         .expect("send tap activation");
 
     let mut line = String::new();
@@ -174,10 +180,16 @@ fn tcp_notifications_can_be_disabled() {
         .send(ServerMessage::LayerChange { new: "base".into() })
         .expect("send layer change");
     notification_tx
-        .send(ServerMessage::HoldActivated { key: "a".into() })
+        .send(ServerMessage::HoldActivated {
+            key: "a".into(),
+            reason: None,
+        })
         .expect("send hold activation");
     notification_tx
-        .send(ServerMessage::TapActivated { key: "a".into() })
+        .send(ServerMessage::TapActivated {
+            key: "a".into(),
+            reason: None,
+        })
         .expect("send tap activation");
     send_push_msg_and_reload(&notification_tx);
 
@@ -196,23 +208,62 @@ fn tcp_notifications_can_all_be_enabled() {
             TAP_ACTIVATED,
             MESSAGE_PUSH,
             CONFIG_FILE_RELOAD,
+            KEY_INPUT,
+            CHORD_RESOLVED,
+            TAP_DANCE_RESOLVED,
+            INPUT_GRAB,
         ],
     );
     notification_tx
         .send(ServerMessage::LayerChange { new: "base".into() })
         .expect("send layer change");
     notification_tx
-        .send(ServerMessage::HoldActivated { key: "a".into() })
+        .send(ServerMessage::HoldActivated {
+            key: "a".into(),
+            reason: None,
+        })
         .expect("send hold activation");
     notification_tx
-        .send(ServerMessage::TapActivated { key: "a".into() })
+        .send(ServerMessage::TapActivated {
+            key: "a".into(),
+            reason: None,
+        })
         .expect("send tap activation");
+    for msg in [
+        ServerMessage::KeyInput {
+            key: "a".into(),
+            action: LiveKeyAction::Press,
+            t: 1,
+        },
+        ServerMessage::ChordResolved {
+            keys: "a+s".into(),
+            action: "esc".into(),
+            t: 2,
+        },
+        ServerMessage::TapDanceResolved {
+            key: "a".into(),
+            tap_count: 2,
+            action: "b".into(),
+            t: 3,
+        },
+        ServerMessage::InputGrab {
+            active: true,
+            devices: vec![],
+            reason: None,
+        },
+    ] {
+        notification_tx.send(msg).expect("send KeyPath event");
+    }
     send_push_msg_and_reload(&notification_tx);
 
     for notification in [
         "LayerChange",
         "HoldActivated",
         "TapActivated",
+        "KeyInput",
+        "ChordResolved",
+        "TapDanceResolved",
+        "InputGrab",
         "MessagePush",
         "ConfigFileReload",
     ] {
