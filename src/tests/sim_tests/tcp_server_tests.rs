@@ -8,8 +8,9 @@ use std::time::{Duration, Instant};
 use parking_lot::Mutex;
 
 use kanata_tcp_protocol::{
-    CHORD_RESOLVED, CONFIG_FILE_RELOAD, ClientMessage, HOLD_ACTIVATED, INPUT_GRAB, KEY_INPUT,
-    LAYER_CHANGE, LiveKeyAction, MESSAGE_PUSH, ServerMessage, TAP_ACTIVATED, TAP_DANCE_RESOLVED,
+    CAPS_WORD_CHANGED, CHORD_RESOLVED, CONFIG_FILE_RELOAD, ClientMessage, HOLD_ACTIVATED,
+    INPUT_GRAB, KEY_INPUT, LAYER_CHANGE, LiveKeyAction, MESSAGE_PUSH, ServerMessage, TAP_ACTIVATED,
+    TAP_DANCE_RESOLVED,
 };
 
 use crate::{Kanata, TcpServer};
@@ -343,6 +344,37 @@ fn tcp_notifications_push_msg_and_reload_can_be_chosen_separately() {
         "unexpected notification: {line}"
     );
     assert_no_notification(&mut reader);
+}
+
+#[test]
+fn caps_word_state_is_answered_on_request_and_notified_only_when_subscribed() {
+    let (mut stream, mut reader, notification_tx, _wakeup_rx) = notification_test_client();
+    stream
+        .write_all(&serde_json::to_vec(&ClientMessage::RequestCapsWord {}).unwrap())
+        .expect("send caps word request");
+    stream
+        .write_all(b"\n")
+        .expect("terminate caps word request");
+    let mut line = String::new();
+    reader.read_line(&mut line).expect("caps word response");
+    assert_eq!(line.trim(), r#"{"CapsWordChanged":{"active":false}}"#);
+
+    notification_tx
+        .send(ServerMessage::CapsWordChanged { active: true })
+        .expect("send caps word change");
+    assert_no_notification(&mut reader);
+
+    set_subscriptions(&mut stream, &mut reader, vec![CAPS_WORD_CHANGED]);
+    notification_tx
+        .send(ServerMessage::CapsWordChanged { active: true })
+        .expect("send caps word change");
+    reader
+        .get_ref()
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .expect("set read timeout");
+    let mut line = String::new();
+    reader.read_line(&mut line).expect("caps word notification");
+    assert_eq!(line.trim(), r#"{"CapsWordChanged":{"active":true}}"#);
 }
 
 fn send_push_msg_and_reload(notification_tx: &SyncSender<ServerMessage>) {
