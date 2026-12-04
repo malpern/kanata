@@ -856,7 +856,7 @@ impl KbdIn {
                 }
                 if device_matches(name) && register_device(name) {
                     log::info!("Device '{name}' appeared and was registered");
-                    registered_names.push(name.clone());
+                    registered_names.push(name.to_string());
                 }
             }
             if !registered_names.is_empty() {
