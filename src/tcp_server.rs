@@ -563,17 +563,9 @@ impl TcpServer {
         self
     }
 
-    /// Binds `address` and serves it. Panics when the address is unavailable;
-    /// an embedder that must not panic binds itself and calls [`TcpServer::start_tcp`].
     #[cfg(feature = "tcp_server")]
     pub fn start(&mut self, kanata: Arc<Mutex<Kanata>>) {
         let listener = TcpListener::bind(self.address).expect("TCP server starts");
-        self.start_tcp(listener, kanata);
-    }
-
-    /// Serves an already-bound TCP listener.
-    #[cfg(feature = "tcp_server")]
-    pub fn start_tcp(&mut self, listener: TcpListener, kanata: Arc<Mutex<Kanata>>) {
         let connections = self.connections.clone();
         let wakeup_channel = self.wakeup_channel.clone();
         let policy = self.policy.clone();
