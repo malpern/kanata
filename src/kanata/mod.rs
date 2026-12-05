@@ -1154,6 +1154,18 @@ impl Kanata {
     /// Update keyberon layout state for press/release, handle repeat separately
     pub fn handle_input_event(&mut self, event: &KeyEvent) -> Result<()> {
         log::debug!("process recv ev {event:?}");
+        #[cfg(all(target_os = "macos", feature = "passthru_ahk"))]
+        if let Some(name) = event.session_virtual_key() {
+            if let Some(index) = self.virtual_keys.get(name).copied() {
+                handle_fakekey_action(
+                    FakeKeyAction::Tap,
+                    self.layout.bm(),
+                    FAKE_KEY_ROW,
+                    index as u16,
+                );
+            }
+            return Ok(());
+        }
         if event.value == KeyValue::Press {
             self.layout
                 .bm()
@@ -3317,6 +3329,13 @@ impl Kanata {
     }
 
     pub fn is_idle(&self) -> bool {
+        self.caps_word.is_none() && self.is_modifier_sequencing_idle()
+    }
+
+    /// A Caps Word timer cannot reorder an identity modifier. Keep every other
+    /// idle constraint: undecided tap-holds, one-shots, macros and repeats can.
+    /// This is NOT the processing loop's sleep/timeout predicate.
+    pub fn is_modifier_sequencing_idle(&self) -> bool {
         let pressed_keys_means_not_idle =
             !self.waiting_for_idle.is_empty() || self.live_reload_requested;
         if self.gamepad_moving || self.gamepad_debounce_pending {
@@ -3339,7 +3358,6 @@ impl Kanata {
             && self.macro_on_press_cancel_duration == 0
             && self.move_mouse_state_horizontal.is_none()
             && self.dynamic_macro_replay_state.is_none()
-            && self.caps_word.is_none()
             && self.vkeys_pending_release.is_empty()
             && self.vkeys_to_release.is_empty()
             && self
