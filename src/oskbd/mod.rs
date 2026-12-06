@@ -105,6 +105,9 @@ use kanata_parser::keys::OsCode;
 pub struct KeyEvent {
     pub code: OsCode,
     pub value: KeyValue,
+    /// Session-only commands share the physical input FIFO without becoming keys.
+    #[cfg(all(target_os = "macos", feature = "passthru_ahk"))]
+    session_virtual_key: Option<&'static str>,
     #[cfg(not(all(target_os = "windows", not(feature = "interception_driver"))))]
     device_id: Option<std::num::NonZeroU8>,
 }
@@ -115,9 +118,26 @@ impl KeyEvent {
         Self {
             code,
             value,
+            #[cfg(all(target_os = "macos", feature = "passthru_ahk"))]
+            session_virtual_key: None,
             #[cfg(not(all(target_os = "windows", not(feature = "interception_driver"))))]
             device_id: None,
         }
+    }
+
+    /// The host has observed a new physical both-Shift episode. Resolve the
+    /// reserved virtual key in the LIVE config on the processing thread; its
+    /// absence is the opt-out, including after a reload. Never emits a Shift.
+    #[cfg(all(target_os = "macos", feature = "passthru_ahk"))]
+    pub fn session_caps_word_trigger() -> Self {
+        let mut event = Self::new(OsCode::KEY_RESERVED, KeyValue::WakeUp);
+        event.session_virtual_key = Some("kp-physical-both-shift-caps-word");
+        event
+    }
+
+    #[cfg(all(target_os = "macos", feature = "passthru_ahk"))]
+    pub fn session_virtual_key(&self) -> Option<&'static str> {
+        self.session_virtual_key
     }
 
     /// Returns the device ID that produced this event, if known.
