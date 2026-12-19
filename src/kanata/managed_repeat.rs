@@ -72,6 +72,7 @@ impl Kanata {
             None => return Ok(()),
         };
 
+        #[cfg(not(all(feature = "simulated_input", feature = "simulated_output")))]
         #[cfg(target_os = "macos")]
         if self.kbd_out.output_suspended() {
             state.clear_timers();
