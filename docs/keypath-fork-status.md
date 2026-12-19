@@ -1,22 +1,21 @@
 # Kanata upstream strategy for KeyPath
 
-Updated December 3, 2026. This page tracks the patches on
+Updated December 19, 2026. This page tracks the patches on
 [`malpern/kanata:keypath/bundled`](https://github.com/malpern/kanata/tree/keypath/bundled).
 
 ## Current baseline
 
-- The December rebase brought `keypath/bundled` onto Kanata's v1.13 prerelease
-  baseline (`5aa179d`). The fork integrated it in `e9e4ab7` and subsequently
-  added the `CapsWordChanged` event (`0a3dca4`).
+- The current stack starts at upstream main `22ddbd0` (Kanata 1.13.0).
+  It retains the session bridge, managed repeat, Caps Word events, snapshot
+  query and physical trigger through bundled head `48694a1`.
 - KeyPath embeds Kanata in a user-session worker. The app uses an
   authenticated Unix-domain socket for control and event subscriptions.
   The session runtime has retired VirtualHID output.
   [Control channel (ADR-046)](https://github.com/malpern-labs/KeyPath/blob/master/docs/adr/adr-046-session-engine-control-channel.md)
   · [Retired runtime (ADR-045)](https://github.com/malpern-labs/KeyPath/blob/master/docs/adr/adr-045-retire-privileged-runtime-stack.md)
-- Two upstream PRs are open. Both passed all five CI checks and are awaiting
-  maintainer review. Hold further submissions until we hear back.
-  [#2261, gamepad build fix](https://github.com/jtroo/kanata/pull/2261)
-  · [#2262, simulator JSON](https://github.com/jtroo/kanata/pull/2262)
+- Upstream supplies the Windows gamepad cleanup, simulator JSON and macOS
+  VID:PID listing. The replay excludes `2f53ae5` and `baa868c` and keeps
+  the event subscription changes from `e109d6b` without its gamepad hunk.
 
 ## Upstream submission order
 
@@ -25,9 +24,9 @@ patches to maintain. Use maintainer feedback to adjust the order and scope.
 
 | Wave | Change | Status or prerequisite |
 | --- | --- | --- |
-| 1 | Fix the gamepad caller in the `passthru_ahk` build | [#2261](https://github.com/jtroo/kanata/pull/2261) is open. The regression came from [#2233](https://github.com/jtroo/kanata/pull/2233). |
-| 1 | Add simulator `--json` and canonical key names (`2f53ae5`) | [#2262](https://github.com/jtroo/kanata/pull/2262) is open, with layer events and multi-file output. |
-| 1 | Show vendor and product IDs in macOS `--list` output (`baa868c`) | Next submission. Mirrors the [Linux VID:PID change](https://github.com/jtroo/kanata/pull/1857). |
+| 1 | Fix the gamepad caller in the `passthru_ahk` build | [#2261](https://github.com/jtroo/kanata/pull/2261) merged as `e7be2c2`. |
+| 1 | Add simulator `--json` and canonical key names (`2f53ae5`) | [#2262](https://github.com/jtroo/kanata/pull/2262) merged as `c80b333`. |
+| 1 | Show vendor and product IDs in macOS `--list` output (`baa868c`) | [#2263](https://github.com/jtroo/kanata/pull/2263) merged as `a01c1d8`. |
 | 2 | Add a reason to tap-hold activation events (`9c90a31`) | Use upstream's keylogging permission and event subscriptions. |
 | 2 | Add the key-input event (`0771123`, subscription changes in `e109d6b`) | Use the same permission and subscription rules. |
 | 2 | Add chord and tap-dance resolution events (`0db4cb0`) | Re-propose [#2077](https://github.com/jtroo/kanata/pull/2077) with those rules. We closed the earlier PR ourselves. |
