@@ -4085,10 +4085,7 @@ mod tcp_layer_change_tests {
     /// production kanata for the physical keyboard.
     #[test]
     fn emit_input_grab_sends_authoritative_status_over_channel() {
-        let _lk = match crate::tests::CFG_PARSE_LOCK.lock() {
-            Ok(guard) => guard,
-            Err(poisoned) => poisoned.into_inner(),
-        };
+        let _lk = crate::tests::cfg_parse_guard();
         let mut k = Kanata::new_from_str(
             r"
 (defsrc a)
