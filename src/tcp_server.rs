@@ -38,14 +38,10 @@ const CHORD_RESOLVED_SUBSCRIPTION: u16 = 1 << 6;
 #[cfg(feature = "tcp_server")]
 const TAP_DANCE_RESOLVED_SUBSCRIPTION: u16 = 1 << 7;
 #[cfg(feature = "tcp_server")]
-const INPUT_GRAB_SUBSCRIPTION: u16 = 1 << 8;
+const CAPS_WORD_CHANGED_SUBSCRIPTION: u16 = 1 << 8;
 #[cfg(feature = "tcp_server")]
-const CAPS_WORD_CHANGED_SUBSCRIPTION: u16 = 1 << 9;
-#[cfg(feature = "tcp_server")]
-const DEFAULT_SUBSCRIPTIONS: u16 = LAYER_CHANGE_SUBSCRIPTION
-    | MESSAGE_PUSH_SUBSCRIPTION
-    | CONFIG_FILE_RELOAD_SUBSCRIPTION
-    | INPUT_GRAB_SUBSCRIPTION;
+const DEFAULT_SUBSCRIPTIONS: u16 =
+    LAYER_CHANGE_SUBSCRIPTION | MESSAGE_PUSH_SUBSCRIPTION | CONFIG_FILE_RELOAD_SUBSCRIPTION;
 
 /// A client's notification stream and the events it subscribed to.
 #[cfg(feature = "tcp_server")]
@@ -75,7 +71,6 @@ impl Connection {
                 KEY_INPUT => KEY_INPUT_SUBSCRIPTION,
                 CHORD_RESOLVED => CHORD_RESOLVED_SUBSCRIPTION,
                 TAP_DANCE_RESOLVED => TAP_DANCE_RESOLVED_SUBSCRIPTION,
-                INPUT_GRAB => INPUT_GRAB_SUBSCRIPTION,
                 CAPS_WORD_CHANGED => CAPS_WORD_CHANGED_SUBSCRIPTION,
                 _ => {
                     return Err(format!(
@@ -99,7 +94,6 @@ impl Connection {
             ServerMessage::KeyInput { .. } => KEY_INPUT_SUBSCRIPTION,
             ServerMessage::ChordResolved { .. } => CHORD_RESOLVED_SUBSCRIPTION,
             ServerMessage::TapDanceResolved { .. } => TAP_DANCE_RESOLVED_SUBSCRIPTION,
-            ServerMessage::InputGrab { .. } => INPUT_GRAB_SUBSCRIPTION,
             ServerMessage::CapsWordChanged { .. } => CAPS_WORD_CHANGED_SUBSCRIPTION,
             _ => return false,
         };
@@ -896,29 +890,6 @@ fn serve_commands(
                             ),
                         }
                     }
-                    ClientMessage::RequestInputGrab {} => {
-                        // Answer with the last authoritative grab status
-                        // cached by `emit_input_grab`. If the grab attempt
-                        // has not resolved yet (nothing cached), send no
-                        // response: we never fabricate a status, and the
-                        // client falls back to its own detection on silence.
-                        let k = kanata.lock();
-                        let cached = k.last_input_grab.clone();
-                        drop(k);
-                        if let Some((active, devices, reason)) = cached {
-                            let msg = ServerMessage::InputGrab {
-                                active,
-                                devices,
-                                reason,
-                            };
-                            match stream.write_all(&msg.as_bytes()) {
-                                Ok(_) => {}
-                                Err(err) => {
-                                    log::error!("Error writing response to RequestInputGrab: {err}")
-                                }
-                            }
-                        }
-                    }
                     ClientMessage::RequestCapsWord {} => {
                         let active = kanata.lock().caps_word.is_some();
                         let msg = ServerMessage::CapsWordState { active };
@@ -944,7 +915,6 @@ fn serve_commands(
                             "set-mouse".to_string(),
                             "subscribe".to_string(),
                             "key-input".to_string(),
-                            "input-grab".to_string(),
                             "caps-word-changed".to_string(),
                             "request-caps-word".to_string(),
                         ];

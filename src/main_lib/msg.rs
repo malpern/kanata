@@ -47,8 +47,6 @@ enum MsgCommand {
     CurrentLayerInfo,
     /// Print the names of all virtual keys, one per line.
     ListFakeKeys,
-    /// Print whether kanata holds its input devices, then the grabbed device names.
-    InputGrab,
     /// Print whether Caps Word is on.
     CapsWord,
     /// Act on a virtual key. Fails if the key does not exist.
@@ -193,20 +191,6 @@ fn execute(
                 _ => None,
             })?;
             output(out, output_format, &line, &[cfg_text])?;
-        }
-        MsgCommand::InputGrab => {
-            conn.send(&ClientMessage::RequestInputGrab {})?;
-            let (line, lines) = conn.wait_for(|r| match r {
-                Reply::Message(ServerMessage::InputGrab {
-                    active, devices, ..
-                }) => Some(
-                    std::iter::once(format!("active: {active}"))
-                        .chain(devices)
-                        .collect::<Vec<_>>(),
-                ),
-                _ => None,
-            })?;
-            output(out, output_format, &line, &lines)?;
         }
         MsgCommand::CapsWord => {
             conn.send(&ClientMessage::RequestCapsWord {})?;
@@ -546,7 +530,6 @@ mod tests {
                     MsgCommand::ReloadFile { path, opts: opts() }
                 }
                 ClientMessage::Hello {} => MsgCommand::Hello,
-                ClientMessage::RequestInputGrab {} => MsgCommand::InputGrab,
                 ClientMessage::RequestCapsWord {} => MsgCommand::CapsWord,
             }
         }

@@ -14,9 +14,8 @@ pub const CONFIG_FILE_RELOAD: &str = "ConfigFileReload";
 pub const KEY_INPUT: &str = "KeyInput";
 pub const CHORD_RESOLVED: &str = "ChordResolved";
 pub const TAP_DANCE_RESOLVED: &str = "TapDanceResolved";
-pub const INPUT_GRAB: &str = "InputGrab";
 pub const CAPS_WORD_CHANGED: &str = "CapsWordChanged";
-pub const VALID_SUBSCRIBE_OPTIONS: [&str; 10] = [
+pub const VALID_SUBSCRIBE_OPTIONS: [&str; 9] = [
     LAYER_CHANGE,
     HOLD_ACTIVATED,
     TAP_ACTIVATED,
@@ -25,7 +24,6 @@ pub const VALID_SUBSCRIBE_OPTIONS: [&str; 10] = [
     KEY_INPUT,
     CHORD_RESOLVED,
     TAP_DANCE_RESOLVED,
-    INPUT_GRAB,
     CAPS_WORD_CHANGED,
 ];
 
@@ -108,30 +106,6 @@ pub enum ServerMessage {
         action: String,
         t: u64,
     },
-    /// Authoritative report of whether kanata has physically grabbed (seized)
-    /// the input keyboard device(s).
-    ///
-    /// This is ground truth straight from the OS grab layer — it is NOT
-    /// inferred from key-event flow, so it is immune to the ambiguity of
-    /// "no keys seen" (idle user vs. failed grab vs. synthetic/VNC input that
-    /// bypasses the physical seize).
-    ///
-    /// Emitted on startup once the grab attempt resolves, and again on any
-    /// change afterward (devices released for recovery/lock, re-seized via the
-    /// recovery path, or devices added/removed).
-    ///
-    /// - `active`: true if at least one physical device is currently seized.
-    /// - `devices`: names of the currently seized devices. Always present;
-    ///   empty when `active` is false.
-    /// - `reason`: optional human-readable explanation, typically populated on
-    ///   failure (e.g. another process holds an exclusive grab, not running as
-    ///   root, driver not approved).
-    InputGrab {
-        active: bool,
-        devices: Vec<String>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        reason: Option<String>,
-    },
     /// Sent when Caps Word turns on or off, whether by its trigger, a key
     /// that ends it, or its timeout.
     CapsWordChanged {
@@ -194,16 +168,6 @@ pub enum ClientMessage {
     RequestFakeKeyNames {},
     RequestCurrentLayerInfo {},
     RequestCurrentLayerName {},
-    /// Request the current authoritative input-grab status on demand.
-    ///
-    /// The server normally emits `ServerMessage::InputGrab` only on grab-state
-    /// transitions (startup resolution and subsequent changes). A client that
-    /// connects after startup misses that one-shot signal, so it can send this
-    /// to fetch the last known status. The response is a `ServerMessage::InputGrab`
-    /// identical in shape to the transition-emitted one. If the grab has not yet
-    /// resolved (nothing cached), the server sends no response (the client falls
-    /// back to its own detection).
-    RequestInputGrab {},
     /// Request whether Caps Word is on now. The response is a
     /// `ServerMessage::CapsWordState`, so a client that connects while Caps
     /// Word is on does not have to wait for its next change.
@@ -355,18 +319,6 @@ mod tests {
     }
 
     #[test]
-    fn test_request_input_grab_round_trip() {
-        // Wire format the Swift client sends after Hello.
-        let json = r#"{"RequestInputGrab":{}}"#;
-        let msg: ClientMessage = serde_json::from_str(json).unwrap();
-        assert!(matches!(msg, ClientMessage::RequestInputGrab {}));
-
-        // Serializes back to the canonical empty-struct form.
-        let serialized = serde_json::to_string(&ClientMessage::RequestInputGrab {}).unwrap();
-        assert_eq!(serialized, json);
-    }
-
-    #[test]
     fn test_request_fake_key_names() {
         let json = r#"{"RequestFakeKeyNames":{}}"#;
         let msg: ClientMessage = serde_json::from_str(json).unwrap();
@@ -502,85 +454,6 @@ mod tests {
             json,
             r#"{"ChordResolved":{"keys":"s+d","action":"esc","t":12345}}"#
         );
-    }
-
-    #[test]
-    fn test_input_grab_active_json_format() {
-        let msg = ServerMessage::InputGrab {
-            active: true,
-            devices: vec![
-                "Apple Internal Keyboard / Trackpad".to_string(),
-                "HHKB-Hybrid".to_string(),
-            ],
-            reason: None,
-        };
-        let json = serde_json::to_string(&msg).unwrap();
-        assert_eq!(
-            json,
-            r#"{"InputGrab":{"active":true,"devices":["Apple Internal Keyboard / Trackpad","HHKB-Hybrid"]}}"#
-        );
-
-        // Round-trip
-        let parsed: ServerMessage = serde_json::from_str(&json).unwrap();
-        match parsed {
-            ServerMessage::InputGrab {
-                active,
-                devices,
-                reason,
-            } => {
-                assert!(active);
-                assert_eq!(
-                    devices,
-                    vec!["Apple Internal Keyboard / Trackpad", "HHKB-Hybrid"]
-                );
-                assert!(reason.is_none());
-            }
-            _ => panic!("Expected InputGrab"),
-        }
-    }
-
-    #[test]
-    fn test_input_grab_failure_json_format() {
-        let msg = ServerMessage::InputGrab {
-            active: false,
-            devices: vec![],
-            reason: Some("another process has exclusive grab".to_string()),
-        };
-        let json = serde_json::to_string(&msg).unwrap();
-        assert_eq!(
-            json,
-            r#"{"InputGrab":{"active":false,"devices":[],"reason":"another process has exclusive grab"}}"#
-        );
-
-        // Round-trip
-        let parsed: ServerMessage = serde_json::from_str(&json).unwrap();
-        match parsed {
-            ServerMessage::InputGrab {
-                active,
-                devices,
-                reason,
-            } => {
-                assert!(!active);
-                assert!(devices.is_empty());
-                assert_eq!(
-                    reason.as_deref(),
-                    Some("another process has exclusive grab")
-                );
-            }
-            _ => panic!("Expected InputGrab"),
-        }
-    }
-
-    #[test]
-    fn test_input_grab_no_reason_omits_field() {
-        // Stable schema: devices always present, reason omitted when None.
-        let msg = ServerMessage::InputGrab {
-            active: false,
-            devices: vec![],
-            reason: None,
-        };
-        let json = serde_json::to_string(&msg).unwrap();
-        assert_eq!(json, r#"{"InputGrab":{"active":false,"devices":[]}}"#);
     }
 
     #[test]

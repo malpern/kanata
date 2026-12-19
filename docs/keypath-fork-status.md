@@ -7,7 +7,7 @@ Updated December 19, 2026. This page tracks the patches on
 
 - The current stack starts at upstream main `22ddbd0` (Kanata 1.13.0).
   It retains the session bridge, managed repeat, Caps Word events, snapshot
-  query and physical trigger through bundled head `48694a1`.
+  query and physical trigger from the integration at `423a43e`.
 - KeyPath embeds Kanata in a user-session worker. The app uses an
   authenticated Unix-domain socket for control and event subscriptions.
   The session runtime has retired VirtualHID output.
@@ -15,7 +15,7 @@ Updated December 19, 2026. This page tracks the patches on
   · [Retired runtime (ADR-045)](https://github.com/malpern-labs/KeyPath/blob/master/docs/adr/adr-045-retire-privileged-runtime-stack.md)
 - Upstream supplies the Windows gamepad cleanup, simulator JSON and macOS
   VID:PID listing. The replay excludes `2f53ae5` and `baa868c` and keeps
-  the event subscription changes from `e109d6b` without its gamepad hunk.
+  the event subscription changes from `366671a` without its gamepad hunk.
 
 ## Upstream submission order
 
@@ -27,13 +27,12 @@ patches to maintain. Use maintainer feedback to adjust the order and scope.
 | 1 | Fix the gamepad caller in the `passthru_ahk` build | [#2261](https://github.com/jtroo/kanata/pull/2261) merged as `e7be2c2`. |
 | 1 | Add simulator `--json` and canonical key names (`2f53ae5`) | [#2262](https://github.com/jtroo/kanata/pull/2262) merged as `c80b333`. |
 | 1 | Show vendor and product IDs in macOS `--list` output (`baa868c`) | [#2263](https://github.com/jtroo/kanata/pull/2263) merged as `a01c1d8`. |
-| 2 | Add a reason to tap-hold activation events (`9c90a31`) | Use upstream's keylogging permission and event subscriptions. |
-| 2 | Add the key-input event (`0771123`, subscription changes in `e109d6b`) | Use the same permission and subscription rules. |
-| 2 | Add chord and tap-dance resolution events (`0db4cb0`) | Re-propose [#2077](https://github.com/jtroo/kanata/pull/2077) with those rules. We closed the earlier PR ourselves. |
-| 2 | Report and query input-grab status (`a4584a9`, `fc0b057`, part of `e03bde1`) | Include the `kanata msg input-grab` command. Status can be available without keylogging permission. |
-| 3 | Offer the control protocol over a Unix-domain socket (`93b4fa4` through `e99c44f`) | Open an issue first. Propose an owner-only socket and same-user peer check. Keep KeyPath's session checks in the fork. |
-| 3 | Improve macOS stuck-key recovery and report processing delays (`666b7a4`, `7ce4289`, `22159c8`) | Collect data showing when the fault occurs and whether recovery helps. |
-| Later | Revisit managed repeat (`699e7cf` through `34db949`, `4a15027`) | The maintainer was waiting for another user to test [#2070](https://github.com/jtroo/kanata/pull/2070). Get that evidence before resubmitting. |
+| 2 | Add a reason to tap-hold activation events (`1d79f37`) | Use upstream's keylogging permission and event subscriptions. |
+| 2 | Add the key-input event (`3fde082`, subscription changes in `366671a`) | Use the same permission and subscription rules. |
+| 2 | Add chord and tap-dance resolution events (`0782a95`) | Re-propose [#2077](https://github.com/jtroo/kanata/pull/2077) with those rules. We closed the earlier PR ourselves. |
+| 3 | Offer the control protocol over a Unix-domain socket (`11f0eec` through `22e94bc`) | Open an issue first. Propose an owner-only socket and same-user peer check. Keep KeyPath's session checks in the fork. |
+| 3 | Improve macOS stuck-key recovery and report processing delays (`4c20cb6`, `ae1a2de`, `3a9119e`) | Collect data showing when the fault occurs and whether recovery helps. |
+| Later | Revisit managed repeat (`4e73108` through `e204c8f`, `a66ccd2`) | The maintainer was waiting for another user to test [#2070](https://github.com/jtroo/kanata/pull/2070). Get that evidence before resubmitting. |
 
 Upstream added the [keylogging permission gate](https://github.com/jtroo/kanata/pull/2235)
 as a prerequisite for more typing events. For command-dependent branching,
@@ -44,24 +43,29 @@ points toward extending `switch`.
 
 | Patch | Why KeyPath carries it |
 | --- | --- |
-| Embedded mapped-input query, explicit source keys, and embedded input policy (`371710d`, `2f57bec`, `137a922`) | The session worker needs these APIs when it embeds Kanata. Revisit if another host needs them. |
-| Host passthrough repeats (`910bc97`) | The KeyPath host handles this output path. |
-| Session policy, owner PID and audit-token peer checks (`cd10040` and policy changes in `93b4fa4`) | These enforce the launch and peer requirements of the signed KeyPath app. |
-| `Kanata::set_host_allows_keylogging` (`e109d6b`) | The host enables typing events on its authenticated socket. Decide whether to include this hook after discussing the socket proposal. |
-| `CapsWordChanged` notification (`0a3dca4`) | The fork carries the event. Its upstream submission is still to be decided. |
+| Embedded mapped-input query, explicit source keys, and embedded input policy (`8a01c58`, `8283ac7`, `45faa2d`) | The session worker needs these APIs when it embeds Kanata. Revisit if another host needs them. |
+| Host passthrough repeats (`d9c28d0`) | The KeyPath host handles this output path. |
+| Session policy, owner PID and audit-token peer checks (`22e94bc` and policy changes in `11f0eec`) | These enforce the launch and peer requirements of the signed KeyPath app. |
+| `Kanata::set_host_allows_keylogging` (`366671a`) | The host enables typing events on its authenticated socket. Decide whether to include this hook after discussing the socket proposal. |
+| `CapsWordChanged` notification (`0f480f1`) | The fork carries the event. Its upstream submission is still to be decided. |
 
-## Candidates for removal
+## Retired runtime cleanup
 
-Confirm whether any session-runtime build still depends on these paths before
-removing them.
-
-- The 120-second VirtualHID readiness wait (`043639a`).
-- Output recovery and the output-loss portion of managed-repeat suspension
-  (`45363be`, part of `4a15027`).
-- DriverKit report-boundary preservation and the dependency pin
-  (`bb5df3f`, `9c860c4`). Kanata and the KeyPath bridge pin the same
-  [DriverKit revision](https://github.com/malpern/driverkit/commit/9fcaf6fe5af0059466afcd4d6c9713fd10c0216c).
-  Change both together if the pin is removed.
+- Removed the fork's InputGrab notification, cached status, request, subscription,
+  CLI query and device-name tracking (`36e3dec`, `a70f7a9`, part of `366671a`).
+  The embedded host starts the processing loop directly. Only the native
+  event loop ever populated that cache. Session health comes from the worker.
+- Reverted `faaab98` to upstream's 10-second readiness wait. Upstream still
+  releases input on output loss or lock and reclaims devices after recovery.
+- Removed the passthrough backend's no-op suspension hooks. Keep native
+  suspension and timer clearing (`b44d86f`, `a66ccd2`) while standalone
+  managed repeat can synthesize presses during a disconnect. The simulator
+  exercises suspension in the managed-repeat tests.
+- Keep `2e3a34f` for event ordering in the shared macOS processing loop and
+  the [DriverKit pin](https://github.com/malpern/driverkit/commit/9fcaf6fe5af0059466afcd4d6c9713fd10c0216c)
+  (`a733951`). Its native changes preserve HID report boundaries and reconnect
+  state. Verify both with a standalone keyboard before switching to crates.io.
+  Kanata itself depends on DriverKit on macOS. KeyPath uses Core Graphics I/O.
 
 ## How to submit an upstream PR
 

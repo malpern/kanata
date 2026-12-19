@@ -417,21 +417,6 @@ pub struct Kanata {
     debounce_duration_ms: u16,
     #[cfg(any(target_os = "linux", target_os = "android"))]
     debounce_algorithm: kanata_parser::cfg::debounce_algorithm::DebounceAlgorithm,
-    /// Sender for unsolicited server notifications pushed to TCP clients.
-    /// Cloned from the notification channel created in `main`. Lives on the
-    /// struct so the OS event/grab loop (which only receives the key-event
-    /// channel) can broadcast `ServerMessage::InputGrab` via the shared
-    /// `Arc<Mutex<Kanata>>`. `None` when the TCP server is disabled.
-    #[cfg(feature = "tcp_server")]
-    pub tcp_notify_tx: Option<Sender<ServerMessage>>,
-    /// Last authoritative input-grab status emitted via `emit_input_grab`,
-    /// cached so a TCP client can fetch it on demand with
-    /// `ClientMessage::RequestInputGrab` (the transition-only broadcast is
-    /// missed by clients that connect after startup). Tuple is
-    /// `(active, devices, reason)`. `None` until the grab attempt first
-    /// resolves.
-    #[cfg(feature = "tcp_server")]
-    pub last_input_grab: Option<(bool, Vec<String>, Option<String>)>,
 }
 
 #[derive(PartialEq, Clone, Copy)]
@@ -718,10 +703,6 @@ impl Kanata {
             debounce_duration_ms: cfg.options.linux_opts.debounce_duration_ms,
             #[cfg(any(target_os = "linux", target_os = "android"))]
             debounce_algorithm: cfg.options.linux_opts.debounce_algorithm,
-            #[cfg(feature = "tcp_server")]
-            tcp_notify_tx: None,
-            #[cfg(feature = "tcp_server")]
-            last_input_grab: None,
         })
     }
 
@@ -919,10 +900,6 @@ impl Kanata {
             debounce_duration_ms: cfg.options.linux_opts.debounce_duration_ms,
             #[cfg(any(target_os = "linux", target_os = "android"))]
             debounce_algorithm: cfg.options.linux_opts.debounce_algorithm,
-            #[cfg(feature = "tcp_server")]
-            tcp_notify_tx: None,
-            #[cfg(feature = "tcp_server")]
-            last_input_grab: None,
         })
     }
 
@@ -1346,40 +1323,6 @@ impl Kanata {
                     action,
                     t
                 );
-            }
-        }
-    }
-
-    /// Broadcast authoritative input-grab status over TCP.
-    ///
-    /// `active` is whether at least one physical device is currently seized;
-    /// `devices` is the list of seized device names (empty when not active);
-    /// `reason` is an optional explanation (typically a failure cause).
-    ///
-    /// This is ground truth from the OS grab layer, not inferred from key-event
-    /// flow, so it is immune to the "no keys seen" ambiguity (idle user vs.
-    /// failed grab vs. synthetic/VNC input). Uses the notification sender stored
-    /// on the struct so the OS event loop can call it via the shared
-    /// `Arc<Mutex<Kanata>>`. Feature-gated to tcp_server only.
-    #[cfg(feature = "tcp_server")]
-    pub fn emit_input_grab(&mut self, active: bool, devices: Vec<String>, reason: Option<String>) {
-        // Cache the latest status unconditionally (even when the TCP server is
-        // disabled) so a later `RequestInputGrab` can answer with ground truth.
-        // This always reflects the most recently emitted status.
-        self.last_input_grab = Some((active, devices.clone(), reason.clone()));
-
-        if let Some(tx) = &self.tcp_notify_tx {
-            match tx.try_send(ServerMessage::InputGrab {
-                active,
-                devices,
-                reason,
-            }) {
-                Ok(()) => {
-                    log::info!("[InputGrab] sent active={active}");
-                }
-                Err(e) => {
-                    log::warn!("[InputGrab] drop: channel full or disconnected: {e}");
-                }
             }
         }
     }
@@ -4075,85 +4018,6 @@ mod tcp_layer_change_tests {
             }
         }
         changes
-    }
-
-    /// Verifies the `InputGrab` emit path end-to-end through the same
-    /// notification channel wiring used in `main`: a `Kanata` with
-    /// `tcp_notify_tx` set, `emit_input_grab` called, and the exact wire bytes
-    /// (newline-terminated JSON) asserted on the receiver. This stands in for a
-    /// live grab test, which is unsafe to run because it would fight the
-    /// production kanata for the physical keyboard.
-    #[test]
-    fn emit_input_grab_sends_authoritative_status_over_channel() {
-        let _lk = crate::tests::cfg_parse_guard();
-        let mut k = Kanata::new_from_str(
-            r"
-(defsrc a)
-(deflayer base b)
-            ",
-            Default::default(),
-        )
-        .expect("failed to parse cfg");
-
-        // Nothing emitted yet => no cached status for RequestInputGrab to read.
-        assert!(k.last_input_grab.is_none());
-
-        // Wire the notification channel exactly like main.rs does.
-        let (tx, rx) = sync_channel::<ServerMessage>(10);
-        k.tcp_notify_tx = Some(tx);
-
-        // Success: grab active with a device list, no reason.
-        k.emit_input_grab(
-            true,
-            vec!["Apple Internal Keyboard / Trackpad".to_string()],
-            None,
-        );
-        let msg = rx.try_recv().expect("expected an InputGrab message");
-        assert_eq!(
-            String::from_utf8(msg.as_bytes()).unwrap(),
-            "{\"InputGrab\":{\"active\":true,\"devices\":[\"Apple Internal Keyboard / Trackpad\"]}}\n"
-        );
-
-        // The cache (what RequestInputGrab reads back) reflects the last emit.
-        assert_eq!(
-            k.last_input_grab,
-            Some((
-                true,
-                vec!["Apple Internal Keyboard / Trackpad".to_string()],
-                None
-            ))
-        );
-
-        // Failure: grab inactive, empty devices, with a reason.
-        k.emit_input_grab(
-            false,
-            Vec::new(),
-            Some("another process has exclusive grab".to_string()),
-        );
-        let msg = rx.try_recv().expect("expected an InputGrab message");
-        assert_eq!(
-            String::from_utf8(msg.as_bytes()).unwrap(),
-            "{\"InputGrab\":{\"active\":false,\"devices\":[],\"reason\":\"another process has exclusive grab\"}}\n"
-        );
-
-        // Cache tracks the failure status too.
-        assert_eq!(
-            k.last_input_grab,
-            Some((
-                false,
-                vec![],
-                Some("another process has exclusive grab".to_string())
-            ))
-        );
-
-        // No notification sender => no panic, nothing emitted (TCP disabled).
-        // Dropping the sender closes the channel, so the receiver reports it as
-        // disconnected (and never as a delivered message). The cache is still
-        // updated so RequestInputGrab works even when broadcasts are disabled.
-        k.tcp_notify_tx = None;
-        k.emit_input_grab(true, vec!["x".to_string()], None);
-        assert!(matches!(rx.try_recv(), Err(TryRecvError::Disconnected)));
-        assert_eq!(k.last_input_grab, Some((true, vec!["x".to_string()], None)));
     }
 
     #[test]

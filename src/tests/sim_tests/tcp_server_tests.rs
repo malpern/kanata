@@ -9,7 +9,7 @@ use parking_lot::Mutex;
 
 use kanata_tcp_protocol::{
     CAPS_WORD_CHANGED, CHORD_RESOLVED, CONFIG_FILE_RELOAD, ClientMessage, HOLD_ACTIVATED,
-    INPUT_GRAB, KEY_INPUT, LAYER_CHANGE, LiveKeyAction, MESSAGE_PUSH, ServerMessage, TAP_ACTIVATED,
+    KEY_INPUT, LAYER_CHANGE, LiveKeyAction, MESSAGE_PUSH, ServerMessage, TAP_ACTIVATED,
     TAP_DANCE_RESOLVED,
 };
 
@@ -216,7 +216,6 @@ fn tcp_notifications_can_all_be_enabled() {
             KEY_INPUT,
             CHORD_RESOLVED,
             TAP_DANCE_RESOLVED,
-            INPUT_GRAB,
         ],
     );
     notification_tx
@@ -251,11 +250,6 @@ fn tcp_notifications_can_all_be_enabled() {
             action: "b".into(),
             t: 3,
         },
-        ServerMessage::InputGrab {
-            active: true,
-            devices: vec![],
-            reason: None,
-        },
     ] {
         notification_tx.send(msg).expect("send KeyPath event");
     }
@@ -268,7 +262,6 @@ fn tcp_notifications_can_all_be_enabled() {
         "KeyInput",
         "ChordResolved",
         "TapDanceResolved",
-        "InputGrab",
         "MessagePush",
         "ConfigFileReload",
     ] {
