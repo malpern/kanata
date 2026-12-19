@@ -99,6 +99,8 @@ mod multi;
 use multi::*;
 mod oneshot;
 use oneshot::*;
+mod roll;
+use roll::*;
 mod r#override;
 use r#override::*;
 mod permutations;
@@ -157,6 +159,8 @@ use kanata_keyberon::layout::*;
 
 type HashSet<T> = rustc_hash::FxHashSet<T>;
 type HashMap<K, V> = rustc_hash::FxHashMap<K, V>;
+
+pub mod debounce_algorithm;
 
 #[cfg(test)]
 mod tests;
@@ -1275,6 +1279,8 @@ pub struct ParserState {
     pub lsp_hints: RefCell<LspHints>,
     /// Exprs of each `zippy-change-config` action; parsed once `defzippy` is known.
     zippy_change_configs: RefCell<Option<Vec<Vec<SExpr>>>>,
+    /// Tag names of `roll` actions mapped to their numeric ids.
+    roll_tags: RefCell<HashMap<String, u16>>,
     hand_map: Option<&'static custom_tap_hold::HandMap>,
     a: Arc<Allocations>,
 }
@@ -1310,6 +1316,7 @@ impl Default for ParserState {
             gamepad: None,
             lsp_hints: Default::default(),
             zippy_change_configs: RefCell::new(Some(vec![])),
+            roll_tags: Default::default(),
             hand_map: None,
             a: unsafe { Allocations::new() },
             pctx: ParserContext::default(),
@@ -1722,6 +1729,7 @@ fn parse_action_list(ac: &[SExpr], s: &ParserState) -> Result<&'static KanataAct
             parse_macro_cancel_on_next_press_cancel_on_release(&ac[1..], s, RepeatMacro::Yes)
         }
         UNICODE | SYM => parse_unicode(&ac[1..], s),
+        ROLL => parse_roll(&ac[1..], s),
         ONE_SHOT | ONE_SHOT_PRESS | ONE_SHOT_PRESS_A => {
             parse_one_shot(&ac[1..], s, OneShotEndConfig::EndOnFirstPress)
         }

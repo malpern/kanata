@@ -380,40 +380,23 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 pub struct Outputs {
     pub events: Vec<String>,
-    pub sim_events: Vec<SimEvent>,
     ticks: u64,
-    total_time_ms: u64,
 }
 
 impl Outputs {
     fn new() -> Self {
         Self {
             events: vec![],
-            sim_events: vec![],
             ticks: 0,
-            total_time_ms: 0,
         }
     }
 
     fn push(&mut self, event: impl AsRef<str>) {
         if self.ticks > 0 {
             self.events.push(format!("t:{}ms", self.ticks));
-            self.total_time_ms += self.ticks;
         }
         self.events.push(event.as_ref().to_string());
         self.ticks = 0;
-    }
-
-    fn push_sim_event(&mut self, event: SimEvent) {
-        self.sim_events.push(event);
-    }
-
-    fn current_time(&self) -> u64 {
-        self.total_time_ms + self.ticks
-    }
-
-    pub fn duration_ms(&self) -> u64 {
-        self.total_time_ms + self.ticks
     }
 }
 
@@ -421,6 +404,7 @@ impl Outputs {
 pub struct KbdOut {
     pub log: LogFmt,
     pub outputs: Outputs,
+    simulation: Option<SimulationResult>,
     output_suspended: AtomicBool,
 }
 
@@ -429,6 +413,7 @@ impl KbdOut {
         Ok(Self {
             log: LogFmt::new(),
             outputs: Outputs::new(),
+            simulation: None,
             output_suspended: AtomicBool::new(false),
         })
     }
@@ -472,6 +457,21 @@ impl KbdOut {
         true
     }
     pub fn write_key(&mut self, key: OsCode, value: KeyValue) -> Result<(), io::Error> {
+        if self.simulation.is_some() {
+            let action = match value {
+                KeyValue::Press => Some(SimKeyAction::Press),
+                KeyValue::Release => Some(SimKeyAction::Release),
+                KeyValue::Repeat => Some(SimKeyAction::Repeat),
+                KeyValue::Tap | KeyValue::WakeUp => None,
+            };
+            if let Some(action) = action {
+                self.record_sim_event(|t| SimEvent::Output {
+                    t,
+                    action,
+                    key: Self::canonical_key_name(KeyCode::from(key)),
+                });
+            }
+        }
         let key_ev = KeyEvent::new(key, value);
         let event = {
             #[cfg(target_os = "macos")]
@@ -492,29 +492,17 @@ impl KbdOut {
     }
     pub fn press_key(&mut self, key: OsCode) -> Result<(), io::Error> {
         self.log.press_key(key);
-        let key_name = Self::canonical_key_name(KeyCode::from(key));
-        self.outputs.push_sim_event(SimEvent::Output {
-            t: self.outputs.current_time(),
-            action: SimKeyAction::Press,
-            key: key_name,
-        });
         self.write_key(key, KeyValue::Press)
     }
     pub fn release_key(&mut self, key: OsCode) -> Result<(), io::Error> {
         self.log.release_key(key);
-        let key_name = Self::canonical_key_name(KeyCode::from(key));
-        self.outputs.push_sim_event(SimEvent::Output {
-            t: self.outputs.current_time(),
-            action: SimKeyAction::Release,
-            key: key_name,
-        });
         self.write_key(key, KeyValue::Release)
     }
     pub fn release_tracked_output_keys(&mut self, _reason: &str) {}
     pub fn send_unicode(&mut self, c: char) -> Result<(), io::Error> {
         self.log.send_unicode(c);
-        self.outputs.push_sim_event(SimEvent::Unicode {
-            t: self.outputs.current_time(),
+        self.record_sim_event(|t| SimEvent::Unicode {
+            t,
             character: c.to_string(),
         });
         self.outputs.push(format!("outU:{c}"));
@@ -522,8 +510,8 @@ impl KbdOut {
     }
     pub fn click_btn(&mut self, btn: Btn) -> Result<(), io::Error> {
         self.log.click_btn(btn);
-        self.outputs.push_sim_event(SimEvent::Mouse {
-            t: self.outputs.current_time(),
+        self.record_sim_event(|t| SimEvent::Mouse {
+            t,
             action: SimMouseAction::Click,
             data: format!("{btn:?}"),
         });
@@ -532,8 +520,8 @@ impl KbdOut {
     }
     pub fn release_btn(&mut self, btn: Btn) -> Result<(), io::Error> {
         self.log.release_btn(btn);
-        self.outputs.push_sim_event(SimEvent::Mouse {
-            t: self.outputs.current_time(),
+        self.record_sim_event(|t| SimEvent::Mouse {
+            t,
             action: SimMouseAction::Release,
             data: format!("{btn:?}"),
         });
@@ -542,8 +530,8 @@ impl KbdOut {
     }
     pub fn scroll(&mut self, direction: MWheelDirection, distance: u16) -> Result<(), io::Error> {
         self.log.scroll(direction, distance);
-        self.outputs.push_sim_event(SimEvent::Mouse {
-            t: self.outputs.current_time(),
+        self.record_sim_event(|t| SimEvent::Mouse {
+            t,
             action: SimMouseAction::Scroll,
             data: format!("{direction:?},{distance}"),
         });
@@ -554,8 +542,8 @@ impl KbdOut {
     pub fn move_mouse(&mut self, mv: CalculatedMouseMove) -> Result<(), io::Error> {
         let (direction, distance) = (mv.direction, mv.distance);
         self.log.move_mouse(direction, distance);
-        self.outputs.push_sim_event(SimEvent::Mouse {
-            t: self.outputs.current_time(),
+        self.record_sim_event(|t| SimEvent::Mouse {
+            t,
             action: SimMouseAction::Move,
             data: format!("{direction:?},{distance}"),
         });
@@ -567,8 +555,8 @@ impl KbdOut {
         for mv in moves {
             let (direction, distance) = (&mv.direction, &mv.distance);
             self.log.move_mouse(*direction, *distance);
-            self.outputs.push_sim_event(SimEvent::Mouse {
-                t: self.outputs.current_time(),
+            self.record_sim_event(|t| SimEvent::Mouse {
+                t,
                 action: SimMouseAction::Move,
                 data: format!("{direction:?},{distance}"),
             });
@@ -579,8 +567,8 @@ impl KbdOut {
     }
     pub fn set_mouse(&mut self, x: u16, y: u16) -> Result<(), io::Error> {
         self.log.set_mouse(x, y);
-        self.outputs.push_sim_event(SimEvent::Mouse {
-            t: self.outputs.current_time(),
+        self.record_sim_event(|t| SimEvent::Mouse {
+            t,
             action: SimMouseAction::Move,
             data: format!("@{x},{y}"),
         });
@@ -590,6 +578,9 @@ impl KbdOut {
     pub fn tick(&mut self) {
         self.outputs.ticks += 1;
         self.log.ticks += 1;
+        if let Some(simulation) = &mut self.simulation {
+            simulation.duration_ms += 1;
+        }
     }
 
     fn canonical_key_name(kc: KeyCode) -> String {
@@ -637,7 +628,7 @@ impl KbdOut {
             KeyCode::RBracket => "rbrc".into(),
             KeyCode::Bslash => "bksl".into(),
             KeyCode::NonUsBslash => "nubs".into(),
-            KeyCode::NonUsHash => "nu#".into(),
+            KeyCode::NonUsHash => "nuhs".into(),
             KeyCode::SColon => "scln".into(),
             KeyCode::Quote => "apos".into(),
             KeyCode::Comma => "comm".into(),
@@ -683,7 +674,7 @@ impl KbdOut {
             KeyCode::KpAsterisk => "kp*".into(),
             KeyCode::KpMinus => "kp-".into(),
             KeyCode::KpPlus => "kp+".into(),
-            KeyCode::KpEnter => "kpenter".into(),
+            KeyCode::KpEnter => "kprt".into(),
             KeyCode::Kp0 => "kp0".into(),
             KeyCode::Kp1 => "kp1".into(),
             KeyCode::Kp2 => "kp2".into(),
@@ -695,52 +686,48 @@ impl KbdOut {
             KeyCode::Kp8 => "kp8".into(),
             KeyCode::Kp9 => "kp9".into(),
             KeyCode::KpDot => "kp.".into(),
-            KeyCode::KpEqual => "kp=".into(),
+            KeyCode::KpEqual => "NumpadEqual".into(),
             _ => format!("{:?}", kc).to_lowercase(),
         }
     }
 
-    pub fn record_input_press(&mut self, key: OsCode) {
-        let key_name = Self::canonical_key_name(KeyCode::from(key));
-        self.outputs.push_sim_event(SimEvent::Input {
-            t: self.outputs.current_time(),
-            action: SimKeyAction::Press,
-            key: key_name,
-        });
-    }
-
-    pub fn record_input_release(&mut self, key: OsCode) {
-        let key_name = Self::canonical_key_name(KeyCode::from(key));
-        self.outputs.push_sim_event(SimEvent::Input {
-            t: self.outputs.current_time(),
-            action: SimKeyAction::Release,
-            key: key_name,
-        });
-    }
-
-    pub fn record_input_repeat(&mut self, key: OsCode) {
-        let key_name = Self::canonical_key_name(KeyCode::from(key));
-        self.outputs.push_sim_event(SimEvent::Input {
-            t: self.outputs.current_time(),
-            action: SimKeyAction::Repeat,
-            key: key_name,
-        });
-    }
-
-    pub fn record_layer_change(&mut self, from: &str, to: &str) {
-        self.outputs.push_sim_event(SimEvent::Layer {
-            t: self.outputs.current_time(),
-            from: from.to_string(),
-            to: to.to_string(),
-        });
-    }
-
-    pub fn build_simulation_result(&self, final_layer: Option<String>) -> SimulationResult {
-        SimulationResult {
-            events: self.outputs.sim_events.clone(),
-            final_layer,
-            duration_ms: self.outputs.duration_ms(),
+    fn record_sim_event(&mut self, make_event: impl FnOnce(u64) -> SimEvent) {
+        if let Some(simulation) = &mut self.simulation {
+            simulation.events.push(make_event(simulation.duration_ms));
         }
+    }
+
+    pub fn record_input(&mut self, key: OsCode, action: SimKeyAction) {
+        self.record_sim_event(|t| SimEvent::Input {
+            t,
+            action,
+            key: Self::canonical_key_name(KeyCode::from(key)),
+        });
+    }
+
+    pub fn record_layer_change(&mut self, to: &str) {
+        if let Some(simulation) = &mut self.simulation
+            && simulation.final_layer.as_deref() != Some(to)
+            && let Some(from) = simulation.final_layer.replace(to.to_owned())
+        {
+            simulation.events.push(SimEvent::Layer {
+                t: simulation.duration_ms,
+                from,
+                to: to.to_owned(),
+            });
+        }
+    }
+
+    pub fn start_simulation_recording(&mut self, initial_layer: &str) {
+        self.simulation = Some(SimulationResult {
+            events: Vec::new(),
+            final_layer: Some(initial_layer.to_owned()),
+            duration_ms: 0,
+        });
+    }
+
+    pub fn take_simulation_result(&mut self) -> Option<SimulationResult> {
+        self.simulation.take()
     }
 }
 

@@ -114,6 +114,7 @@ fn assert_no_notification(reader: &mut BufReader<TcpStream>) {
 
 #[test]
 fn disconnected_clients_are_removed_from_connections() {
+    let _lk = crate::tests::cfg_parse_guard();
     let k = Kanata::new_from_str("(defsrc a)(deflayer base a)", Default::default())
         .expect("failed to parse cfg");
     let address = TcpListener::bind("127.0.0.1:0")
@@ -146,6 +147,7 @@ fn disconnected_clients_are_removed_from_connections() {
 
 #[test]
 fn tcp_notifications_default_excludes_tap_hold_events() {
+    let _lk = crate::tests::cfg_parse_guard();
     let (mut stream, mut reader, notification_tx, _wakeup_rx) = notification_test_client();
     sync_connection(&mut stream, &mut reader);
     notification_tx
@@ -175,6 +177,7 @@ fn tcp_notifications_default_excludes_tap_hold_events() {
 
 #[test]
 fn tcp_notifications_can_be_disabled() {
+    let _lk = crate::tests::cfg_parse_guard();
     let (mut stream, mut reader, notification_tx, _wakeup_rx) = notification_test_client();
     set_subscriptions(&mut stream, &mut reader, vec![]);
     notification_tx
@@ -199,6 +202,7 @@ fn tcp_notifications_can_be_disabled() {
 
 #[test]
 fn tcp_notifications_can_all_be_enabled() {
+    let _lk = crate::tests::cfg_parse_guard();
     let (mut stream, mut reader, notification_tx, _wakeup_rx) = notification_test_client();
     set_subscriptions(
         &mut stream,
@@ -279,6 +283,7 @@ fn tcp_notifications_can_all_be_enabled() {
 
 #[test]
 fn tcp_notifications_denied_with_keylogging_disabled() {
+    let _lk = crate::tests::cfg_parse_guard();
     let (mut stream, mut reader, _notification_tx, _wakeup_rx) = notification_test_client_with_cfg(
         "(defsrc a)
           (deflayer base a)",
@@ -305,6 +310,7 @@ fn tcp_notifications_denied_with_keylogging_disabled() {
 
 #[test]
 fn tcp_notifications_forward_push_msg_and_reload_by_default() {
+    let _lk = crate::tests::cfg_parse_guard();
     let (mut stream, mut reader, notification_tx, _wakeup_rx) =
         notification_test_client_with_cfg("(defsrc a) (deflayer base a)");
     sync_connection(&mut stream, &mut reader);
@@ -326,6 +332,7 @@ fn tcp_notifications_forward_push_msg_and_reload_by_default() {
 
 #[test]
 fn tcp_notifications_push_msg_and_reload_can_be_chosen_separately() {
+    let _lk = crate::tests::cfg_parse_guard();
     let (mut stream, mut reader, notification_tx, _wakeup_rx) = notification_test_client();
     set_subscriptions(&mut stream, &mut reader, vec![MESSAGE_PUSH]);
     notification_tx
@@ -388,4 +395,21 @@ fn send_push_msg_and_reload(notification_tx: &SyncSender<ServerMessage>) {
             new: "cfg.kbd".into(),
         })
         .expect("send config reload");
+}
+
+#[test]
+fn reload_file_only_accepts_cfg_paths() {
+    let _lk = crate::tests::cfg_parse_guard();
+    let mut k =
+        Kanata::new_from_str("(defsrc a)(deflayer base a)", Default::default()).expect("parse cfg");
+    k.cfg_paths = vec!["./cfg_samples/minimal.kbd".into()];
+    let reload_file = |path: &str| ClientMessage::ReloadFile {
+        path: path.into(),
+        wait: None,
+        timeout_ms: None,
+    };
+    k.handle_client_command(reload_file("cfg_samples/minimal.kbd"))
+        .expect("path passed with --cfg is accepted");
+    k.handle_client_command(reload_file("cfg_samples/kanata.kbd"))
+        .expect_err("path not passed with --cfg is refused");
 }

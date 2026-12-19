@@ -28,6 +28,7 @@ may have content not applicable to the version you are using.
 See below for links to specific guide versions.
 
 ifdef::env-github[]
+* https://github.com/jtroo/kanata/blob/v1.13.0/docs/config.adoc[v1.13.0]
 * https://github.com/jtroo/kanata/blob/v1.12.0/docs/config.adoc[v1.12.0]
 * https://github.com/jtroo/kanata/blob/v1.11.0/docs/config.adoc[v1.11.0]
 * https://github.com/jtroo/kanata/blob/v1.10.1/docs/config.adoc[v1.10.1]
@@ -37,6 +38,7 @@ ifdef::env-github[]
 * https://github.com/jtroo/kanata/blob/v1.8.0/docs/config.adoc[v1.8.0]
 endif::[]
 ifndef::env-github[]
+* link:/config-1.13.0.html[v1.13.0]
 * link:/config-1.12.0.html[v1.12.0]
 * link:/config-1.11.0.html[v1.11.0]
 * link:/config-1.10.1.html[v1.10.1]
@@ -2011,6 +2013,73 @@ In the scenario above, by default the on-release activation
 would trigger deactivation of one-shot;
 thus the pause processing action must be used to stop this from happening.
 
+[[roll]]
+=== roll
+
+**Reference**
+
+Keep keys or layers active after their input key is released,
+as long as another `roll` key with the same tag is still held.
+
+.Syntax:
+[source]
+----
+(roll $tag $action)
+----
+
+[cols="1,3"]
+|===
+| `$tag`
+| A string representing group membership.
+All `roll` actions with the same tag form one group.
+Different tag groups do not affect each other.
+
+| `$action`
+| A key, `XX`, `layer-while-held`, an output chord such as `C-S-lalt`,
+or a `multi` of these.
+Other actions are a parse error.
+|===
+
+**Description**
+
+A `roll` key acts like its `$action` while held.
+When it is released, there are two cases:
+
+- Another `roll` key with the same tag is still held:
+  the keys and layer of `$action` stay active.
+- No other `roll` key with the same tag is held:
+  the keys and layer of this key are released,
+  together with every state the group was keeping.
+
+A `roll` key with `XX` outputs nothing.
+It can serve as an anchor that only keeps its group active.
+
+Pressing a `roll` key again while its states are kept
+takes those states back.
+They are then released like a normal press of that key.
+
+`roll` can be used inside `tap-hold` variants and `tap-dance`.
+A common use is to roll home row modifiers onto a key of the same hand.
+
+.Example:
+[source]
+----
+(defalias
+  ;; Hold d for ctrl. Hold g as an anchor for the same group.
+  ;; Hold d, hold g, release d, tap d: outputs ctrl+d.
+  d_ctl (tap-hold-release 200 200 d (roll left lctl))
+  g_anc (tap-hold-release 200 200 g (roll left XX))
+
+  ;; A separate group: holding these does not keep the group above active.
+  k_ctl (tap-hold-release 200 200 k (roll right rctl))
+  h_anc (tap-hold-release 200 200 h (roll right XX))
+
+  ;; Several keys or a layer.
+  s_cm (tap-hold-release 200 200 s (roll left (multi lctl lmet)))
+  f_nav (tap-hold-release 200 200 f (roll left (layer-while-held nav)))
+)
+----
+
 [[tap-hold]]
 === tap-hold
 
@@ -2837,6 +2906,7 @@ and send one or more keys.
 After the `unmod` key is released, the released modifiers are pressed again.
 The affected modifiers are: `lsft,rsft,lctl,rctl,lmet,rmet,lalt,ralt`.
 
+[[unshift]]
 A variant of `unmod` is `unshift` or `un⇧`.
 This action only releases the `lsft,rsft` keys.
 This can be useful for forcing unshifted keys while AltGr is still held.
@@ -3059,8 +3129,8 @@ Currently supported on macOS only.
 
 | `cmd-exit`
 | Requires a binary compiled with `cmd` enabled.
-| Evaluates to true if the process exit code of the most recent `init-cmd` matches `$exit-code`.
-  The `$exit-code` parameter must be a 32 bit signed integer.
+Evaluates to true if the process exit code of the most recent `init-cmd` matches `$exit-code`.
+The `$exit-code` parameter must be a 32 bit signed integer.
 |===
 
 .Syntax of optional `switch` argument `init-cmd`:
@@ -3484,7 +3554,7 @@ chorded lists are supported. Other actions are not supported.
 === push-msg
 
 NOTE: This action requires the TCP server to be enabled via the
-<<args-port,`-p` / `--port`>> command line argument.
+<<args-tcp,`-p` / `--port`>> command line argument.
 If used without the TCP server enabled, a warning will be logged
 and the action will have no effect.
 
@@ -3786,7 +3856,7 @@ the override will activate.
 (defoverridesv2
   ;; lctl+a will become lalt+9
   ;; except when lsft is held or other-layer is active.
-  (lctl a) (lalt 9) (lsft) (other-layer))
+  (lctl a) (lalt 9) (lsft) (other-layer)
 
   ;; lctl+b will always become lalt+0
   (lctl b) (lalt 0) () ()
@@ -4318,6 +4388,10 @@ Use `kanata --list` to see device hashes.
 | `(product_id N)`
 | Matches devices with the given USB product ID. Valid values: decimal 0-65535, or hex `0x0-0xFFFF`.
 |===
+
+On macOS, `kanata --list` shows both IDs in the `vid:pid` column.
+For example, use `(vendor_id 0x05AC)` and `(product_id 0x0267)`
+for a device listed as `05AC:0267`.
 
 **Description**
 
@@ -5311,7 +5385,7 @@ Device names that do not exist in the list will be ignored.
 
 Device paths are not supported by this option; instead use the device names
 as output by Kanata during startup.  Launch Kanata with a
-<<minimal-configuration,minimal configuration>> (any use of a `linux-dev*`
+<<minimal-config,minimal configuration>> (any use of a `linux-dev*`
 option may hide devices) and look for lines beginning with "registering":
 
 ----
@@ -5515,6 +5589,49 @@ Thus the output bus type is configurable.
 )
 ----
 
+[[linux-only-debounce-duration]]
+=== Linux only: debounce-duration and debounce-algorithm
+
+Debouncing filters out keyboard 'chatter' or 'double taps':
+a faulty key switch that reports several presses or releases for one physical press.
+`debounce-duration` sets the debounce time in milliseconds.
+The default, 0, turns debouncing off.
+
+Debouncing applies to every key event from the devices kanata reads,
+before kanata does anything else with it,
+so it also covers keys that are not in `defsrc`.
+Scroll events are not debounced.
+
+`debounce-algorithm` selects how key events are filtered.
+The names follow
+https://github.com/qmk/qmk_firmware/blob/master/docs/feature_debounce_type.md[QMK's debounce types].
+Debounce times apply to each key separately.
+
+* `asym_eager_defer_pk` (default): a press is sent immediately,
+and further presses of that key within the debounce time are ignored.
+A release is sent once the key has stayed released for the debounce time.
+This adds no delay to key presses.
+* `sym_eager_pk`: any change is sent immediately,
+then the key is ignored for the debounce time.
+If the key ended up in a different state by then, that state is sent.
+* `sym_defer_pk`: a change is sent once the key has stayed in its new state
+for the debounce time.
+Every press and release is delayed by the debounce time.
+
+Debouncing applies to all devices kanata reads,
+so prefer the default unless a keyboard needs otherwise.
+
+Live reload does not apply changes to these options. Restart kanata instead.
+
+.Example:
+[source]
+----
+(defcfg
+  debounce-duration 25 ;; Set debounce duration to 25ms
+  debounce-algorithm asym_eager_defer_pk
+)
+----
+
 [[macos-only-macos-dev-names-include]]
 === macOS only: macos-dev-names-include
 
@@ -5606,7 +5723,7 @@ Without these workarounds,
 within <<process-unmapped-keys,`defcfg`>> you should use
 `process-unmapped-keys (all-except lctl ralt))` or `process-unmapped-keys no`
 **and** also omit both `ralt` and `lctl` from `defsrc`
-and any <<deflayermap,`deflayermap`>> `$input` position.
+and any <<_deflayermap,`deflayermap`>> `$input` position.
 
 .Example:
 [source]
@@ -5998,7 +6115,7 @@ kanata msg -p 7070 event-stream | jq -c 'select(.LayerChange)'
 | Reload the configuration file at a zero-based index of the `--cfg` list.
 
 | `reload-file <PATH> [--skip-wait]`
-| Reload a configuration file. Relative paths are resolved by the kanata process.
+| Reload a configuration file passed with `--cfg`. Relative paths are resolved by the kanata process.
 
 | `event-stream`
 | Print every message from kanata as a JSON line until the connection closes, then exit with a non-zero code.
@@ -6112,7 +6229,7 @@ This is the TCP equivalent of the <<set-mouse>> keyboard action.
 | Load configuration file at the specified index (0-based).
 
 | `{"ReloadFile":{"path":"/path/to/config.kbd"}}`
-| Load a specific configuration file by path.
+| Load a configuration file passed with `--cfg`, by path.
 |===
 
 All reload commands support optional `wait` and `timeout_ms` fields for synchronous confirmation:
@@ -6573,7 +6690,7 @@ For an example, `O-(a b c)` is equivalent to `O-(c b a)`.
 .Example:
 [source]
 ----
-(defvirtualkey hello (macro h (unshift e l) 5 (unshift l o)))
+(defvirtualkeys hello (macro h (unshift e l) 5 (unshift l o)))
 (defseq hello (O-(h l o)))
 ----
 
@@ -6703,7 +6820,7 @@ to read about how chords in sequences behave.
 [[input-chords]]
 === Input chords
 
-Not to be confused with <<output-chords-combos,output chords>>, `+chord+`
+Not to be confused with <<output-chordscombos,output chords>>, `+chord+`
 actions allow you to perform various actions based on which specific combination
 of input keys are pressed together. Such an unordered combination of keys
 is called a "chord". Each chord can perform a different action, allowing you
@@ -6932,6 +7049,13 @@ and get a "timeline" view of input/output events that can help understand how ka
 your input into various key/mouse presses.
 
 WARNING: The format of this view may change. Emoji output may break vertical alignment.
+
+For scripts, run `kanata_simulated_input --json -c sim.kbd -s sim.txt`.
+Standard output contains a JSON object with `events`, `finalLayer`, and
+`duration_ms`. Each event has a `type` and a timestamp `t` in milliseconds
+since the start of the simulation. When multiple simulation files are
+provided, the tool prints an array of results in file order. Logs go to
+standard error. `--json` and `--out` are mutually exclusive.
 
 For more details download the files below and run `kanata_simulated_input -c sim.kbd -s sim.txt` +
   - https://github.com/jtroo/kanata/blob/main/docs/simulated_output/sim.kbd[example config] with simple home row mod bindings +

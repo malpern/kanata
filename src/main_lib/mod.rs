@@ -36,9 +36,10 @@ pub(crate) fn list_devices_macos() {
     print_header();
     print_line();
     for kb in kb_list.iter() {
+        let vid_pid = format!("{:04X}:{:04X}", kb.vendor_id, kb.product_id);
         println!(
-            "0x{:<18X} {:<10} {:<10} {:04X}:{:04X}    {}",
-            kb.hash, kb.vendor_id, kb.product_id, kb.vendor_id, kb.product_id, kb.product_key
+            "0x{:<18X} {:<10} {:<10} {vid_pid:<12} {}",
+            kb.hash, kb.vendor_id, kb.product_id, kb.product_key
         );
     }
     print_line();
@@ -62,8 +63,7 @@ pub(crate) fn list_devices_macos() {
         );
     }
 
-    println!("\nConfiguration examples:");
-    println!("  ;; Match by device name");
+    println!("\nConfiguration example:");
     println!("  (defcfg");
     println!("    macos-dev-names-include (");
     for kb in kb_list
@@ -74,16 +74,10 @@ pub(crate) fn list_devices_macos() {
         println!("      \"{}\"", kb.trim());
     }
     println!("    )");
-    println!("  )\n");
-    println!("  ;; Match by VID:PID (stable across reconnects)");
-    println!("  (defcfg");
-    println!("    macos-dev-ids-include (");
-    let mut seen_ids = std::collections::HashSet::new();
-    for kb in kb_list.iter() {
-        let id = format!("{:04X}:{:04X}", kb.vendor_id, kb.product_id);
-        if seen_ids.insert(id.clone()) {
-            println!("      \"{}\"", id);
-        }
+    println!("    or instead:");
+    println!("    macos-dev-names-include (");
+    for kb in kb_list.iter().map(|k| k.hash) {
+        println!("      \"0x{:<16X}\"", kb);
     }
     println!("    )");
     println!("  )");

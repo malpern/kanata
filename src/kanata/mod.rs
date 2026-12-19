@@ -154,6 +154,9 @@ mod unknown;
 mod caps_word;
 pub use caps_word::*;
 
+pub mod debounce;
+pub use debounce::*;
+
 type HashSet<T> = rustc_hash::FxHashSet<T>;
 type HashMap<K, V> = rustc_hash::FxHashMap<K, V>;
 
@@ -409,6 +412,11 @@ pub struct Kanata {
     /// Whether last reload was successful
     #[cfg(feature = "tcp_server")]
     last_reload_ok: bool,
+    /// Debounce settings, read once when the event loop starts. Live reload does not apply them.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    debounce_duration_ms: u16,
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    debounce_algorithm: kanata_parser::cfg::debounce_algorithm::DebounceAlgorithm,
     /// Sender for unsolicited server notifications pushed to TCP clients.
     /// Cloned from the notification channel created in `main`. Lives on the
     /// struct so the OS event/grab loop (which only receives the key-event
@@ -706,6 +714,10 @@ impl Kanata {
             start_time: web_time::Instant::now(),
             #[cfg(feature = "tcp_server")]
             last_reload_ok: true,
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            debounce_duration_ms: cfg.options.linux_opts.debounce_duration_ms,
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            debounce_algorithm: cfg.options.linux_opts.debounce_algorithm,
             #[cfg(feature = "tcp_server")]
             tcp_notify_tx: None,
             #[cfg(feature = "tcp_server")]
@@ -903,6 +915,10 @@ impl Kanata {
             start_time: web_time::Instant::now(),
             #[cfg(feature = "tcp_server")]
             last_reload_ok: true,
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            debounce_duration_ms: cfg.options.linux_opts.debounce_duration_ms,
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            debounce_algorithm: cfg.options.linux_opts.debounce_algorithm,
             #[cfg(feature = "tcp_server")]
             tcp_notify_tx: None,
             #[cfg(feature = "tcp_server")]
@@ -1411,7 +1427,12 @@ impl Kanata {
         self.tick_physical_idle_timeout();
         self.macro_on_press_cancel_duration = self.macro_on_press_cancel_duration.saturating_sub(1);
         tick_record_state(&mut self.dynamic_macro_record_state);
-        zippy_tick(self.caps_word.is_some());
+        // Zippychord freezes its chord deadline while the layout defers output (see `zchd_tick`).
+        let layout_pending = {
+            let layout = self.layout.b();
+            layout.waiting.is_some() || !layout.queue.is_empty()
+        };
+        zippy_tick(self.caps_word.is_some(), layout_pending);
         self.prev_keys.clear();
         self.prev_keys.append(&mut self.cur_keys);
         self.tick_held_vkeys();
@@ -2699,7 +2720,16 @@ impl Kanata {
                 Ok(())
             }
             ClientMessage::ReloadNum { index, .. } => self.request_live_reload_num(index),
-            ClientMessage::ReloadFile { path, .. } => self.request_live_reload_file(path),
+            ClientMessage::ReloadFile { path, .. } => {
+                let canonical = std::fs::canonicalize(&path).ok();
+                let index = self.cfg_paths.iter().position(|p| {
+                    canonical.is_some() && std::fs::canonicalize(p).ok() == canonical
+                });
+                match index {
+                    Some(index) => self.request_live_reload_num(index),
+                    None => bail!("ReloadFile only accepts files passed with --cfg: {path}"),
+                }
+            }
             _ => {
                 // For non-reload commands, we don't validate here - they're handled directly in tcp_server
                 Ok(())
@@ -2775,6 +2805,13 @@ impl Kanata {
     /// all connected clients.
     fn check_handle_layer_change(&mut self, tx: &Option<Sender<ServerMessage>>) {
         let cur_layer = self.layout.bm().current_layer();
+        #[cfg(all(
+            not(feature = "simulated_input"),
+            not(feature = "passthru_ahk"),
+            feature = "simulated_output"
+        ))]
+        self.kbd_out
+            .record_layer_change(&self.layer_info[cur_layer].name);
         if cur_layer != self.prev_layer {
             let new = self.layer_info[cur_layer].name.clone();
             self.prev_layer = cur_layer;
@@ -4048,10 +4085,7 @@ mod tcp_layer_change_tests {
     /// production kanata for the physical keyboard.
     #[test]
     fn emit_input_grab_sends_authoritative_status_over_channel() {
-        let _lk = match crate::tests::CFG_PARSE_LOCK.lock() {
-            Ok(guard) => guard,
-            Err(poisoned) => poisoned.into_inner(),
-        };
+        let _lk = crate::tests::cfg_parse_guard();
         let mut k = Kanata::new_from_str(
             r"
 (defsrc a)
@@ -4124,10 +4158,7 @@ mod tcp_layer_change_tests {
 
     #[test]
     fn direct_held_layer_press_and_release_emit_layer_changes() {
-        let _lk = match crate::tests::CFG_PARSE_LOCK.lock() {
-            Ok(guard) => guard,
-            Err(poisoned) => poisoned.into_inner(),
-        };
+        let _lk = crate::tests::cfg_parse_guard();
         let mut k = Kanata::new_from_str(
             r"
 (defsrc a)
@@ -4160,10 +4191,7 @@ mod tcp_layer_change_tests {
 
     #[test]
     fn oneshot_held_layer_timeout_emits_both_transitions_within_one_tick_batch() {
-        let _lk = match crate::tests::CFG_PARSE_LOCK.lock() {
-            Ok(guard) => guard,
-            Err(poisoned) => poisoned.into_inner(),
-        };
+        let _lk = crate::tests::cfg_parse_guard();
         let mut k = Kanata::new_from_str(
             r"
 (defsrc a)
@@ -4191,10 +4219,7 @@ mod tcp_layer_change_tests {
 
     #[test]
     fn oneshot_held_layer_consumed_by_keypress_emits_both_transitions_within_one_tick_batch() {
-        let _lk = match crate::tests::CFG_PARSE_LOCK.lock() {
-            Ok(guard) => guard,
-            Err(poisoned) => poisoned.into_inner(),
-        };
+        let _lk = crate::tests::cfg_parse_guard();
         let mut k = Kanata::new_from_str(
             r"
 (defsrc a b)

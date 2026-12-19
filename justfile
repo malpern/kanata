@@ -35,7 +35,7 @@ test:
   cargo test -p kanata -p kanata-parser -p kanata-keyberon -p kanata-wasm -p kanata-tcp-protocol -- --nocapture
   cargo test --features=simulated_output sim_tests
   cargo test --features=simulated_output -- must_be_single_threaded --ignored --test-threads=1
-  cargo clippy --all
+  cargo clippy -p kanata -p kanata-parser -p kanata-keyberon -p kanata-tcp-protocol
 
 fmt:
   cargo fmt --all
@@ -44,7 +44,7 @@ fmt:
 check:
   cargo fmt --all
   cargo check
-  cargo clippy --all
+  cargo clippy -p kanata -p kanata-parser -p kanata-keyberon -p kanata-tcp-protocol
 
 guic:
   cargo check              --features=gui
@@ -61,10 +61,12 @@ ahkf:
 change_subcrate_versions version:
   sed -i 's/^version = ".*"$/version = "{{version}}"/' parser/Cargo.toml tcp_protocol/Cargo.toml keyberon/Cargo.toml
   sed -i 's/^\(#\? \?kanata-\(keyberon\|parser\|tcp-protocol\).*version\) = "[0-9.]*"/\1 = "{{version}}"/' Cargo.toml parser/Cargo.toml
+  cargo check
 
 change_subcrate_versions_pwsh version:
   $files = "parser/Cargo.toml", "tcp_protocol/Cargo.toml", "keyberon/Cargo.toml"; foreach ($f in $files) { (Get-Content $f) -replace '^version = ".*"$', 'version = "{{version}}"' | Set-Content $f }
   $files = "Cargo.toml", "parser/Cargo.toml"; $pattern = '^(#?\s?kanata-(keyberon|parser|tcp-protocol).*version) = "[0-9.]*"'; $replacement = '$1 = "{{version}}"'; foreach ($f in $files) { (Get-Content $f) -replace $pattern, $replacement | Set-Content $f }
+  cargo check
 
 cov:
   cargo llvm-cov clean --workspace
@@ -76,6 +78,7 @@ cov:
   cargo llvm-cov report --html
 
 publish:
+  cargo check
   cd keyberon; cargo publish
   cd tcp_protocol; cargo publish
   cd parser; cargo publish
