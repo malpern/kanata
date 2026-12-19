@@ -114,7 +114,9 @@ pub(crate) fn add_key_output_from_action_to_key_pos(
             }
         }
         Action::Custom(ac) => match ac {
-            CustomAction::Unmodded { keys, .. } | CustomAction::Unshifted { keys } => {
+            CustomAction::Unmodded { keys, .. }
+            | CustomAction::UnmodConsume { keys, .. }
+            | CustomAction::Unshifted { keys } => {
                 for k in keys.iter() {
                     add_kc_output(osc_slot, k.into(), outputs, overrides);
                 }
