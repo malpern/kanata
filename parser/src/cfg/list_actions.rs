@@ -121,6 +121,7 @@ pub const SWITCH: &str = "switch";
 pub const SEQUENCE: &str = "sequence";
 pub const SEQUENCE_NOERASE: &str = "sequence-noerase";
 pub const UNMOD: &str = "unmod";
+pub const UNMOD_CONSUME: &str = "unmod-consume";
 pub const UNSHIFT: &str = "unshift";
 pub const UNSHIFT_A: &str = "un⇧";
 pub const SUPPRESS_KEYS: &str = "suppress-keys";
@@ -259,6 +260,7 @@ pub fn is_list_action(ac: &str) -> bool {
         SEQUENCE,
         SEQUENCE_NOERASE,
         UNMOD,
+        UNMOD_CONSUME,
         UNSHIFT,
         UNSHIFT_A,
         SUPPRESS_KEYS,

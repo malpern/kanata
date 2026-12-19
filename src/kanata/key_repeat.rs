@@ -49,6 +49,10 @@ impl Kanata {
                     if self.cur_keys.contains(&kc)
                         || self.unshifted_keys.contains(&kc)
                         || self.unmodded_keys.contains(&kc)
+                        || self
+                            .consumed_mod_presses
+                            .iter()
+                            .any(|p| p.keys.contains(&kc))
                     {
                         log::debug!("repeat    {:?}", KeyCode::from(osc));
                         if let Err(e) = write_key(&mut self.kbd_out, osc, KeyValue::Repeat) {
@@ -78,6 +82,10 @@ impl Kanata {
                 if self.cur_keys.contains(&kc)
                     || self.unshifted_keys.contains(&kc)
                     || self.unmodded_keys.contains(&kc)
+                    || self
+                        .consumed_mod_presses
+                        .iter()
+                        .any(|p| p.keys.contains(&kc))
                 {
                     log::debug!("repeat    {:?}", KeyCode::from(osc));
                     if let Err(e) = write_key(&mut self.kbd_out, osc, KeyValue::Repeat) {
@@ -95,7 +103,11 @@ impl Kanata {
         let kc = event.code.into();
         if (self.cur_keys.contains(&kc)
             || self.unshifted_keys.contains(&kc)
-            || self.unmodded_keys.contains(&kc))
+            || self.unmodded_keys.contains(&kc)
+            || self
+                .consumed_mod_presses
+                .iter()
+                .any(|p| p.keys.contains(&kc)))
             && let Err(e) = write_key(&mut self.kbd_out, event.code, KeyValue::Repeat)
         {
             bail!("could not write key {e:?}");

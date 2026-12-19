@@ -18,7 +18,7 @@ pub(crate) fn parse_unmod(
     let mut params = ac_params;
     // Parse the optional first-list that specifies the mod keys to use.
     if let Some(mod_list) = ac_params[0].list(s.vars()) {
-        if unmod_type != UNMOD {
+        if unmod_type != UNMOD && unmod_type != UNMOD_CONSUME {
             bail_expr!(
                 &ac_params[0],
                 "{unmod_type} only expects key names but found a list"
@@ -62,6 +62,12 @@ pub(crate) fn parse_unmod(
             bail!("at least one key is required after the modifier key list");
         }
         params = &ac_params[1..];
+    } else if unmod_type == UNMOD_CONSUME {
+        // Consuming every modifier would also hide unrelated held modifiers.
+        bail_expr!(
+            &ac_params[0],
+            "{UNMOD_CONSUME} expects a list of the modifiers it consumes, e.g. (lmet)"
+        );
     }
 
     let keys: Vec<KeyCode> = params.iter().try_fold(Vec::new(), |mut keys, param| {
@@ -87,6 +93,7 @@ pub(crate) fn parse_unmod(
     let keys = s.a.sref_vec(keys);
     match unmod_type {
         UNMOD => custom(CustomAction::Unmodded { keys, mods }, &s.a),
+        UNMOD_CONSUME => custom(CustomAction::UnmodConsume { keys, mods }, &s.a),
         UNSHIFT => custom(CustomAction::Unshifted { keys }, &s.a),
         _ => panic!("Unknown unmod type {unmod_type}"),
     }

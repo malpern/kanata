@@ -366,6 +366,8 @@ pub struct Kanata {
     unshifted_keys: Vec<KeyCode>,
     /// Keys that are suppressed.
     suppressed_keys: Vec<KeyCode>,
+    /// Active `unmod-consume` presses, oldest first.
+    consumed_mod_presses: Vec<ConsumedModPress>,
     /// Keep track of last pressed key for [`CustomAction::Repeat`].
     last_pressed_key: KeyCode,
     /// Names of fake keys mapped to their index in the fake keys row
@@ -652,6 +654,7 @@ impl Kanata {
             unmodded_mods: UnmodMods::empty(),
             unshifted_keys: vec![],
             suppressed_keys: vec![],
+            consumed_mod_presses: vec![],
             last_pressed_key: KeyCode::No,
             virtual_keys: cfg.fake_keys,
             max_key_timing_check: cfg.max_key_timing_check,
@@ -848,6 +851,7 @@ impl Kanata {
             unmodded_mods: UnmodMods::empty(),
             unshifted_keys: vec![],
             suppressed_keys: vec![],
+            consumed_mod_presses: vec![],
             last_pressed_key: KeyCode::No,
             virtual_keys: cfg.fake_keys,
             max_key_timing_check: cfg.max_key_timing_check,
@@ -1800,6 +1804,10 @@ impl Kanata {
                 CustomAction::Unshifted { keys } => {
                     self.unshifted_keys.extend(keys.iter());
                 }
+                CustomAction::UnmodConsume { keys, mods } => {
+                    self.consumed_mod_presses
+                        .push(ConsumedModPress::new(keys, *mods, cur_keys));
+                }
                 CustomAction::Suppressed { suppressed_keys } => {
                     self.suppressed_keys.extend(suppressed_keys.iter());
                 }
@@ -1817,6 +1825,15 @@ impl Kanata {
                 }
                 CustomAction::Unshifted { keys } => {
                     self.unshifted_keys.retain(|k| !keys.contains(k));
+                }
+                CustomAction::UnmodConsume { keys, mods } => {
+                    if let Some(i) = self
+                        .consumed_mod_presses
+                        .iter()
+                        .position(|p| p.is_from(keys, *mods))
+                    {
+                        self.consumed_mod_presses.remove(i);
+                    }
                 }
                 CustomAction::Suppressed { suppressed_keys } => {
                     self.suppressed_keys
@@ -1845,6 +1862,9 @@ impl Kanata {
                 cur_keys.retain(|k| *k != kc);
             }
             cur_keys.extend(self.unmodded_keys.iter());
+        }
+        if !self.consumed_mod_presses.is_empty() {
+            apply_consumed_mod_presses(&mut self.consumed_mod_presses, cur_keys);
         }
         if !self.unshifted_keys.is_empty() {
             cur_keys.retain(|k| !matches!(k, KeyCode::LShift | KeyCode::RShift));
@@ -2447,6 +2467,7 @@ impl Kanata {
                     CustomAction::FakeKeyOnRelease { .. }
                     | CustomAction::DelayOnRelease(_)
                     | CustomAction::Unmodded { .. }
+                    | CustomAction::UnmodConsume { .. }
                     | CustomAction::Unshifted { .. }
                     | CustomAction::Suppressed { .. }
                     // Note: ReverseReleaseOrder is already handled earlier on.
@@ -4113,5 +4134,107 @@ mod tcp_layer_change_tests {
             .expect("batched consume ticks should succeed");
 
         assert_eq!(collect_layer_changes(&rx), vec!["nav", "base"]);
+    }
+}
+
+fn is_mod_keycode(k: KeyCode) -> bool {
+    matches!(
+        k,
+        KeyCode::LShift
+            | KeyCode::RShift
+            | KeyCode::LCtrl
+            | KeyCode::RCtrl
+            | KeyCode::LAlt
+            | KeyCode::RAlt
+            | KeyCode::LGui
+            | KeyCode::RGui
+    )
+}
+
+fn unmod_mod_keycode(m: UnmodMods) -> KeyCode {
+    match m {
+        UnmodMods::LSft => KeyCode::LShift,
+        UnmodMods::RSft => KeyCode::RShift,
+        UnmodMods::LAlt => KeyCode::LAlt,
+        UnmodMods::RAlt => KeyCode::RAlt,
+        UnmodMods::LCtl => KeyCode::LCtrl,
+        UnmodMods::RCtl => KeyCode::RCtrl,
+        UnmodMods::LMet => KeyCode::LGui,
+        UnmodMods::RMet => KeyCode::RGui,
+        _ => unreachable!("all bits of u8 should be covered"), // test_unmodmods_bits
+    }
+}
+
+/// One press of an `unmod-consume` action.
+///
+/// The consumed modifiers stay hidden for this press only until another
+/// non-modifier key is pressed. That key, and everything after it, sees the
+/// modifiers again, so a separately mapped key keeps the user's held modifier.
+#[derive(Debug)]
+struct ConsumedModPress {
+    keys: &'static [KeyCode],
+    mods: UnmodMods,
+    /// Non-modifier keys already down when this press began.
+    /// A key outside this list appearing later counts as independent input.
+    baseline: Vec<KeyCode>,
+    consuming: bool,
+}
+
+impl ConsumedModPress {
+    fn new(keys: &'static [KeyCode], mods: UnmodMods, cur_keys: &[KeyCode]) -> Self {
+        Self {
+            keys,
+            mods,
+            baseline: cur_keys
+                .iter()
+                .copied()
+                .filter(|k| !is_mod_keycode(*k) && !keys.contains(k))
+                .collect(),
+            consuming: true,
+        }
+    }
+
+    fn is_from(&self, keys: &'static [KeyCode], mods: UnmodMods) -> bool {
+        std::ptr::eq(self.keys, keys) && self.mods == mods
+    }
+}
+
+/// Hide the modifiers each consuming press owns, end consumption on
+/// independent input and add every active press's output keys.
+fn apply_consumed_mod_presses(presses: &mut [ConsumedModPress], cur_keys: &mut Vec<KeyCode>) {
+    let independent = |k: &KeyCode, presses: &[ConsumedModPress]| {
+        !is_mod_keycode(*k) && !presses.iter().any(|p| p.keys.contains(k))
+    };
+    for i in 0..presses.len() {
+        if !presses[i].consuming {
+            continue;
+        }
+        let pressed_new = cur_keys
+            .iter()
+            .any(|k| independent(k, presses) && !presses[i].baseline.contains(k));
+        let p = &mut presses[i];
+        if pressed_new {
+            p.consuming = false;
+        } else {
+            // A key released and pressed again must count as new input.
+            p.baseline.retain(|k| cur_keys.contains(k));
+        }
+    }
+    let mut hidden = UnmodMods::empty();
+    for p in presses.iter().filter(|p| p.consuming) {
+        hidden |= p.mods;
+    }
+    if !hidden.is_empty() {
+        for m in hidden.iter() {
+            let kc = unmod_mod_keycode(m);
+            cur_keys.retain(|k| *k != kc);
+        }
+    }
+    for p in presses.iter() {
+        for k in p.keys {
+            if !cur_keys.contains(k) {
+                cur_keys.push(*k);
+            }
+        }
     }
 }

@@ -95,6 +95,14 @@ pub enum CustomAction {
     Unshifted {
         keys: &'static [KeyCode],
     },
+    /// Like `Unmodded`, but scoped to the press that produced it: the listed
+    /// modifiers are hidden only until another non-modifier key is pressed.
+    /// From then on they are restored so independent input keeps them, which
+    /// mirrors how Karabiner consumes a mandatory `from` modifier.
+    UnmodConsume {
+        keys: &'static [KeyCode],
+        mods: UnmodMods,
+    },
     /// Keys that will be temporarily suppressed from Kanata output.
     /// If a suppressed key currently pressed, a release event should be sent for that key.
     /// When the Suppressed action is released, if a suppressed key is still pressed,
