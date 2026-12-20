@@ -993,6 +993,9 @@ impl Kanata {
         self.sequence_always_on = cfg.options.sequence_always_on;
         self.sequence_input_mode = cfg.options.sequence_input_mode;
         self.sequence_timeout = cfg.options.sequence_timeout;
+        // Presses held across the reload can never see their release in the
+        // new layout, and their source actions lived in the old config.
+        self.consumed_mod_presses.clear();
         self.layout = cfg.layout;
         self.key_outputs = cfg.key_outputs;
         self.layer_info = cfg.layer_info;
@@ -4194,7 +4197,10 @@ fn unmod_mod_keycode(m: UnmodMods) -> KeyCode {
 /// modifiers again, so a separately mapped key keeps the user's held modifier.
 #[derive(Debug)]
 struct ConsumedModPress {
-    keys: &'static [KeyCode],
+    /// Address of the source action's key list. Compared, never dereferenced:
+    /// the press must not borrow from a config that a reload can free.
+    source: usize,
+    keys: Vec<KeyCode>,
     mods: UnmodMods,
     /// Non-modifier keys already down when this press began.
     /// A key outside this list appearing later counts as independent input.
@@ -4205,7 +4211,8 @@ struct ConsumedModPress {
 impl ConsumedModPress {
     fn new(keys: &'static [KeyCode], mods: UnmodMods, cur_keys: &[KeyCode]) -> Self {
         Self {
-            keys,
+            source: keys.as_ptr() as usize,
+            keys: keys.to_vec(),
             mods,
             baseline: cur_keys
                 .iter()
@@ -4217,7 +4224,7 @@ impl ConsumedModPress {
     }
 
     fn is_from(&self, keys: &'static [KeyCode], mods: UnmodMods) -> bool {
-        std::ptr::eq(self.keys, keys) && self.mods == mods
+        self.source == keys.as_ptr() as usize && self.keys == keys && self.mods == mods
     }
 }
 
@@ -4253,7 +4260,7 @@ fn apply_consumed_mod_presses(presses: &mut [ConsumedModPress], cur_keys: &mut V
         }
     }
     for p in presses.iter() {
-        for k in p.keys {
+        for k in &p.keys {
             if !cur_keys.contains(k) {
                 cur_keys.push(*k);
             }
