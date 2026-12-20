@@ -1,16 +1,22 @@
 //! `unmod-consume`: a Karabiner-style mandatory-modifier trigger.
 //!
 //! Left Command-A produces B with Command hidden for B only. Q is mapped to A
-//! independently and must keep the user's held Command.
+//! independently and must keep the user's held Command. The trigger's condition
+//! excludes every other non-Shift modifier, so those shortcuts stay as they are.
 
 use super::*;
 
 const CFG: &str = "
  (defcfg)
- (defsrc lmet rmet lsft lctl a q)
+ (defsrc lmet rmet lsft lctl rctl lalt ralt a q)
  (deflayer base
-   lmet rmet lsft lctl
-   (switch ((input real lmet)) (unmod-consume (lmet) b) break () a break)
+   lmet rmet lsft lctl rctl lalt ralt
+   (switch
+     ((and (input real lmet)
+           (not (input real rmet) (input real lctl) (input real rctl)
+                (input real lalt) (input real ralt))))
+     (unmod-consume (lmet) b) break
+     () a break)
    a)
 ";
 
@@ -189,7 +195,7 @@ fn live_reload(k: &mut Kanata, cfg: &str, name: &str) {
     outcome.expect("the reload succeeds");
 }
 
-fn press(k: &mut Kanata, key: &str, value: KeyValue) {
+fn key_event(k: &mut Kanata, key: &str, value: KeyValue) {
     let code = str_to_oscode(key).expect("valid keycode");
     k.handle_input_event(&KeyEvent::new(code, value))
         .expect("input handles fine");
@@ -216,16 +222,16 @@ fn live_reload_while_trigger_held_leaves_nothing_stuck() {
     init_log();
     let _lk = cfg_parse_guard();
     let mut k = Kanata::new_from_str(CFG, Default::default()).expect("cfg parses");
-    press(&mut k, "lmet", KeyValue::Press);
-    press(&mut k, "a", KeyValue::Press);
+    key_event(&mut k, "lmet", KeyValue::Press);
+    key_event(&mut k, "a", KeyValue::Press);
     live_reload(&mut k, CFG, "held");
-    press(&mut k, "a", KeyValue::Release);
-    press(&mut k, "lmet", KeyValue::Release);
+    key_event(&mut k, "a", KeyValue::Release);
+    key_event(&mut k, "lmet", KeyValue::Release);
     // After everything is physically up, a plain A must type plain A: no B
     // left down and no press still hiding or re-adding keys.
     let before = k.kbd_out.outputs.events.len();
-    press(&mut k, "a", KeyValue::Press);
-    press(&mut k, "a", KeyValue::Release);
+    key_event(&mut k, "a", KeyValue::Press);
+    key_event(&mut k, "a", KeyValue::Release);
     let after = k.kbd_out.outputs.events[before..].join(" ");
     let all = k.kbd_out.outputs.events.join(" ");
     let downs = |key: &str| all.matches(&format!("out:↓{key}")).count();
@@ -253,5 +259,48 @@ fn hardware_repeat_of_trigger_repeats_output_without_command() {
     assert!(
         !between.contains("LGui"),
         "Command came back during B: {out}"
+    );
+}
+
+#[test]
+fn other_modifiers_keep_the_original_shortcut() {
+    // Left Command with Control, Option or right Command is a different
+    // shortcut: A stays A and no modifier is hidden.
+    for (name, out) in [
+        ("lctl", "LCtrl"),
+        ("rctl", "RCtrl"),
+        ("lalt", "LAlt"),
+        ("ralt", "RAlt"),
+        ("rmet", "RGui"),
+    ] {
+        for order in [["lmet", name], [name, "lmet"]] {
+            let (first, second) = (order[0], order[1]);
+            let (o1, o2) = if first == "lmet" {
+                ("LGui", out)
+            } else {
+                (out, "LGui")
+            };
+            assert_eq!(
+                format!("dn:{o1} dn:{o2} dn:A up:A up:{o2} up:{o1}"),
+                run(&format!(
+                    "d:{first} t:20 d:{second} t:20 d:a t:20 u:a t:20 u:{second} t:20 u:{first} t:20"
+                )),
+                "{first} then {second}"
+            );
+        }
+    }
+}
+
+#[test]
+fn right_shift_is_also_kept() {
+    let cfg = CFG.replace("lsft", "rsft");
+    assert_eq!(
+        "dn:LGui dn:RShift up:LGui dn:B up:B dn:LGui up:RShift up:LGui",
+        simulate(
+            cfg.as_str(),
+            "d:lmet t:20 d:rsft t:20 d:a t:20 u:a t:20 u:rsft t:20 u:lmet t:20"
+        )
+        .no_time()
+        .to_ascii()
     );
 }
