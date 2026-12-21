@@ -1241,7 +1241,7 @@ impl Kanata {
     /// Returns the number of ticks that elapsed.
     fn handle_time_ticks(&mut self, tx: &Option<Sender<ServerMessage>>) -> Result<u16> {
         let ms_elapsed = self.get_ms_elapsed();
-        self.tick_ms(ms_elapsed, tx)?;
+        self.tick_elapsed(ms_elapsed, tx)?;
 
         if self.live_reload_requested
             && ((self.prev_keys.is_empty() && self.cur_keys.is_empty())
@@ -1270,10 +1270,31 @@ impl Kanata {
         Ok(ms_elapsed as u16)
     }
 
-    pub fn tick_ms(&mut self, ms_elapsed: u128, _tx: &Option<Sender<ServerMessage>>) -> Result<()> {
+    /// Wall time lost to scheduling is not a request to replay missed keystrokes.
+    /// Still process every layout tick, including queued releases. Give repeat
+    /// timers only the last 5 ms so a delayed press cannot become a long hold.
+    pub fn tick_elapsed(
+        &mut self,
+        ms_elapsed: u128,
+        tx: &Option<Sender<ServerMessage>>,
+    ) -> Result<()> {
+        self.tick_with_repeat_budget(ms_elapsed, tx, ms_elapsed.saturating_sub(5))
+    }
+
+    /// Explicit simulation advances the entire requested timeline.
+    pub fn tick_ms(&mut self, ms_elapsed: u128, tx: &Option<Sender<ServerMessage>>) -> Result<()> {
+        self.tick_with_repeat_budget(ms_elapsed, tx, 0)
+    }
+
+    fn tick_with_repeat_budget(
+        &mut self,
+        ms_elapsed: u128,
+        _tx: &Option<Sender<ServerMessage>>,
+        skip_repeat_ticks: u128,
+    ) -> Result<()> {
         let mut extra_ticks: u16 = 0;
-        for _ in 0..ms_elapsed {
-            self.tick_states(_tx)?;
+        for tick in 0..ms_elapsed {
+            self.tick_states(_tx, tick >= skip_repeat_ticks)?;
             if let Some(event) = tick_replay_state(
                 &mut self.dynamic_macro_replay_state,
                 self.dynamic_macro_replay_behaviour,
@@ -1284,7 +1305,7 @@ impl Kanata {
             }
         }
         for i in 0..(extra_ticks.saturating_sub(ms_elapsed as u16)) {
-            self.tick_states(_tx)?;
+            self.tick_states(_tx, true)?;
             if tick_replay_state(
                 &mut self.dynamic_macro_replay_state,
                 self.dynamic_macro_replay_behaviour,
@@ -1362,12 +1383,16 @@ impl Kanata {
         );
     }
 
-    fn tick_states(&mut self, _tx: &Option<Sender<ServerMessage>>) -> Result<()> {
+    fn tick_states(
+        &mut self,
+        _tx: &Option<Sender<ServerMessage>>,
+        advance_repeat: bool,
+    ) -> Result<()> {
         // Runs before handle_keystate_changes, which releases the first queued virtual key
         // itself, so that only one release is forwarded per tick.
         self.tick_queued_vkey_releases();
         self.live_reload_requested |= self.handle_keystate_changes(_tx)?;
-        self.tick_managed_repeat()?;
+        self.tick_managed_repeat(advance_repeat)?;
         self.handle_scrolling()?;
         self.handle_move_mouse()?;
         self.handle_gamepad_edges()?;
