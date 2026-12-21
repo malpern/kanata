@@ -45,7 +45,7 @@ impl ManagedRepeatState {
         self.overrides.insert(osc, (delay, interval));
     }
 
-    fn timing_for(&self, osc: OsCode) -> Option<(u16, u16)> {
+    pub(super) fn timing_for(&self, osc: OsCode) -> Option<(u16, u16)> {
         if let Some(timing) = self.overrides.get(&osc).copied() {
             return Some(timing);
         }
@@ -66,7 +66,7 @@ impl ManagedRepeatState {
 }
 
 impl Kanata {
-    pub(super) fn tick_managed_repeat(&mut self) -> Result<()> {
+    pub(super) fn tick_managed_repeat(&mut self, advance: bool) -> Result<()> {
         let state = match self.managed_repeat_state.as_mut() {
             Some(s) => s,
             None => return Ok(()),
@@ -108,6 +108,11 @@ impl Kanata {
                     },
                 },
             );
+        }
+
+        // Keep tracking transitions during catch-up, but never replay a backlog.
+        if !advance {
+            return Ok(());
         }
 
         // Tick all timers and collect actions.

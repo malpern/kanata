@@ -1,6 +1,20 @@
 use super::*;
 
 impl Kanata {
+    // The embedded session receives hardware repeats even for managed keys.
+    // Decide after mapping so unlisted outputs keep native repeat.
+    fn write_hardware_repeat(&mut self, osc: OsCode) -> std::io::Result<()> {
+        if !osc.is_modifier()
+            && self
+                .managed_repeat_state
+                .as_ref()
+                .is_some_and(|s| s.timing_for(osc).is_some())
+        {
+            return Ok(());
+        }
+        write_key(&mut self.kbd_out, osc, KeyValue::Repeat)
+    }
+
     /// This compares the active keys in the keyberon layout against the potential key outputs for
     /// corresponding physical key in the configuration. If any of keyberon active keys match any
     /// potential physical key output, write the repeat event to the OS.
@@ -55,7 +69,7 @@ impl Kanata {
                             .any(|p| p.keys.contains(&kc))
                     {
                         log::debug!("repeat    {:?}", KeyCode::from(osc));
-                        if let Err(e) = write_key(&mut self.kbd_out, osc, KeyValue::Repeat) {
+                        if let Err(e) = self.write_hardware_repeat(osc) {
                             bail!("could not write key {e:?}")
                         }
                         return Ok(());
@@ -88,7 +102,7 @@ impl Kanata {
                         .any(|p| p.keys.contains(&kc))
                 {
                     log::debug!("repeat    {:?}", KeyCode::from(osc));
-                    if let Err(e) = write_key(&mut self.kbd_out, osc, KeyValue::Repeat) {
+                    if let Err(e) = self.write_hardware_repeat(osc) {
                         bail!("could not write key {e:?}")
                     }
                     return Ok(());
@@ -108,7 +122,7 @@ impl Kanata {
                 .consumed_mod_presses
                 .iter()
                 .any(|p| p.keys.contains(&kc)))
-            && let Err(e) = write_key(&mut self.kbd_out, event.code, KeyValue::Repeat)
+            && let Err(e) = self.write_hardware_repeat(event.code)
         {
             bail!("could not write key {e:?}");
         }
