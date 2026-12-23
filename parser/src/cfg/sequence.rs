@@ -43,7 +43,13 @@ pub(crate) fn parse_sequence_noerase(
     custom(CustomAction::SequenceNoerase(count), &s.a)
 }
 
-pub(crate) fn parse_sequences(exprs: &[&Vec<SExpr>], s: &ParserState) -> Result<KeySeqsToFKeys> {
+pub(crate) fn parse_sequences(
+    exprs: &[&Vec<SExpr>],
+    s: &ParserState,
+    #[cfg(feature = "seq_next_keys")] tcp: &mut CfgTcpOptions,
+) -> Result<KeySeqsToFKeys> {
+    #[cfg(feature = "seq_next_keys")]
+    let mut keys = Vec::new();
     let mut sequences = Trie::new();
     for expr in exprs {
         let mut subexprs = check_first_expr(expr.iter(), "defseq")?.peekable();
@@ -75,6 +81,11 @@ pub(crate) fn parse_sequences(exprs: &[&Vec<SExpr>], s: &ParserState) -> Result<
             }
 
             let keycode_seq = parse_sequence_keys(key_seq, s)?;
+
+            // Every permutation uses the same elements. Collect them once per
+            // binding so a subscriber can probe the trie without listing leaves.
+            #[cfg(feature = "seq_next_keys")]
+            keys.extend_from_slice(&keycode_seq);
 
             // Generate permutations of sequences for overlapping keys.
             let mut permutations = vec![vec![]];
@@ -149,6 +160,12 @@ pub(crate) fn parse_sequences(exprs: &[&Vec<SExpr>], s: &ParserState) -> Result<
                 );
             }
         }
+    }
+    #[cfg(feature = "seq_next_keys")]
+    {
+        keys.sort_unstable();
+        keys.dedup();
+        tcp.sequence_keys = keys.into_boxed_slice();
     }
     Ok(sequences)
 }

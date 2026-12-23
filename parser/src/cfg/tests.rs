@@ -2473,6 +2473,22 @@ fn parse_defseq_overlap_limits() {
         .expect("parses");
 }
 
+#[cfg(feature = "seq_next_keys")]
+#[test]
+fn defseq_next_keys_are_distinct_before_the_host_grants_access() {
+    let cfg = "(defsrc)(deflayer base)(defvirtualkeys v v)
+        (defseq v (O-(a b c d e f)) v (a b) v (a c))";
+    let parse = |s| parse_cfg(s).expect("parses").options.tcp_opts.sequence_keys;
+    let keys = parse(cfg);
+    assert_eq!(
+        keys,
+        parse(&format!("(defcfg danger-tcp-allow-keylogging yes) {cfg}"))
+    );
+    // Three plain keys, six overlap keys and one end marker.
+    assert_eq!(keys.len(), 10);
+    assert!(keys.windows(2).all(|pair| pair[0] < pair[1]));
+}
+
 #[test]
 fn parse_defseq_overlap_too_many() {
     let source = r#"

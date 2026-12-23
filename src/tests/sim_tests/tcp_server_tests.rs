@@ -9,8 +9,8 @@ use parking_lot::Mutex;
 
 use kanata_tcp_protocol::{
     CAPS_WORD_CHANGED, CHORD_RESOLVED, CONFIG_FILE_RELOAD, ClientMessage, HOLD_ACTIVATED,
-    KEY_INPUT, LAYER_CHANGE, LiveKeyAction, MESSAGE_PUSH, ServerMessage, TAP_ACTIVATED,
-    TAP_DANCE_RESOLVED,
+    KEY_INPUT, LAYER_CHANGE, LiveKeyAction, MESSAGE_PUSH, SEQ_STATE, SeqPhase, ServerMessage,
+    TAP_ACTIVATED, TAP_DANCE_RESOLVED,
 };
 
 use crate::{Kanata, TcpServer};
@@ -237,6 +237,16 @@ fn disconnected_clients_are_removed_from_connections() {
     }
 }
 
+fn sequence_start() -> ServerMessage {
+    ServerMessage::SeqState {
+        sequence_id: 1,
+        prefix: String::new(),
+        phase: SeqPhase::Started,
+        next_keys: ["g".to_owned()].into(),
+        remaining_ms: 500,
+    }
+}
+
 #[test]
 fn tcp_notifications_default_excludes_tap_hold_events() {
     let _lk = crate::tests::cfg_parse_guard();
@@ -257,6 +267,7 @@ fn tcp_notifications_default_excludes_tap_hold_events() {
             reason: Some("release-before-timeout".into()),
         })
         .expect("send tap activation");
+    notification_tx.send(sequence_start()).unwrap();
 
     let mut line = String::new();
     reader.read_line(&mut line).expect("layer notification");
@@ -308,6 +319,7 @@ fn tcp_notifications_can_all_be_enabled() {
             KEY_INPUT,
             CHORD_RESOLVED,
             TAP_DANCE_RESOLVED,
+            SEQ_STATE,
         ],
     );
     notification_tx
@@ -342,6 +354,7 @@ fn tcp_notifications_can_all_be_enabled() {
             action: "b".into(),
             t: 3,
         },
+        sequence_start(),
     ] {
         notification_tx.send(msg).expect("send KeyPath event");
     }
@@ -354,6 +367,7 @@ fn tcp_notifications_can_all_be_enabled() {
         "KeyInput",
         "ChordResolved",
         "TapDanceResolved",
+        "SeqState",
         "MessagePush",
         "ConfigFileReload",
     ] {
@@ -377,7 +391,7 @@ fn tcp_notifications_denied_with_keylogging_disabled() {
         "(defsrc a)
           (deflayer base a)",
     );
-    let keylogging_opts = &[HOLD_ACTIVATED, TAP_ACTIVATED];
+    let keylogging_opts = &[HOLD_ACTIVATED, TAP_ACTIVATED, SEQ_STATE];
     for opt in keylogging_opts {
         let subscribe = ClientMessage::Subscribe(vec![opt.to_string()]);
         stream

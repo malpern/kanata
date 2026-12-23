@@ -6322,14 +6322,30 @@ These are sent automatically when events occur:
 
 | `{"TapActivated":{"key":"a","reason":"same-hand-roll"}}`
 | Sent when a tap-hold key triggers its tap action. The `key` field is the physical key name.
+
+| `{"SeqState":{"sequence_id":3,"prefix":"g","next_keys":["r","t"],"phase":"Advanced","remaining_ms":500}}`
+| Shows the current leader sequence and the distinct logical keys that can follow it.
 |===
 
 By default, a client receives `LayerChange`, `ConfigFileReload` and `MessagePush`.
 A client can choose the notifications it receives with
 `{"Subscribe":["LayerChange","MessagePush"]}`.
 The list replaces the current selection; an empty list turns all of them off.
-Valid options are `LayerChange`, `ConfigFileReload`, `MessagePush`, `HoldActivated` and `TapActivated`.
-`HoldActivated` and `TapActivated` require <<danger-tcp-allow-keylogging>>.
+The bundled engine also supports `CapsWordChanged`, `HoldActivated`, `TapActivated`,
+`KeyInput`, `ChordResolved`, `TapDanceResolved` and `SeqState`.
+All of these except `CapsWordChanged` can reveal typing and require
+<<danger-tcp-allow-keylogging>> on a standalone server. An embedded host may
+grant permission itself on a private authenticated connection.
+
+Check for `seq-state-next-keys-v1` in `HelloOk` before subscribing to `SeqState`.
+The first event is `Started` on the next leader press. Each `Advanced` event
+replaces the previous choices, even if releasing an overlapping chord leaves
+the displayed prefix unchanged. Modifiers use configuration spelling such as
+`S-a`. An event describes the current choice, never all paths below it.
+Only Kanata matches and runs the action. An observer should clear its display
+on `Completed`, `Cancelled`, `TimedOut`, a reload or a disconnect.
+Use `remaining_ms` to expire old hints if delivery falls behind.
+The identifier is local to this engine run.
 
 The optional `reason` field explains which rule resolved a tap-hold key.
 For example, if a home row modifier activates unexpectedly, `opposite-hand`

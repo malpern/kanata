@@ -1,3 +1,6 @@
+#[cfg(feature = "tcp_server")]
+pub(crate) mod seq_state;
+
 use crate::Kanata;
 use crate::oskbd::*;
 
@@ -48,6 +51,7 @@ const DEFAULT_SUBSCRIPTIONS: u16 =
 pub struct Connection {
     pub stream: ClientStream,
     subscriptions: u16,
+    seq_state: Option<seq_state::Subscription>,
 }
 
 #[cfg(feature = "tcp_server")]
@@ -56,11 +60,18 @@ impl Connection {
         Self {
             stream,
             subscriptions: DEFAULT_SUBSCRIPTIONS,
+            seq_state: None,
         }
     }
 
-    fn set_subscriptions(&mut self, options: &[String]) -> Result<(), String> {
+    fn set_subscriptions(
+        connections: &Connections,
+        addr: &str,
+        kanata: &Mutex<Kanata>,
+        options: &[String],
+    ) -> Result<(), String> {
         let mut subscriptions = 0;
+        let mut wants_seq_state = false;
         for option in options {
             subscriptions |= match option.as_str() {
                 LAYER_CHANGE => LAYER_CHANGE_SUBSCRIPTION,
@@ -72,6 +83,10 @@ impl Connection {
                 CHORD_RESOLVED => CHORD_RESOLVED_SUBSCRIPTION,
                 TAP_DANCE_RESOLVED => TAP_DANCE_RESOLVED_SUBSCRIPTION,
                 CAPS_WORD_CHANGED => CAPS_WORD_CHANGED_SUBSCRIPTION,
+                SEQ_STATE => {
+                    wants_seq_state = true;
+                    continue;
+                }
                 _ => {
                     return Err(format!(
                         "unknown subscription option {option:?}; valid options: {}",
@@ -80,7 +95,29 @@ impl Connection {
                 }
             };
         }
-        self.subscriptions = subscriptions;
+        // Validate the whole replacement before changing anything. Never hold
+        // the engine lock while waiting on a potentially slow socket writer.
+        let seq_state = {
+            let mut k = kanata.lock();
+            if !k.allows_keylogging() && options.iter().any(|s| subscribe_option_is_keylogging(s)) {
+                return Err(format!(
+                    "Subscribed with options {options:?} while danger-tcp-allow-keylogging is false.\n\
+                     The kanata config must set the option to true to allow this subscribe command."
+                ));
+            }
+            wants_seq_state.then(|| k.seq_notifications.subscribe())
+        };
+        let mut connections = connections.lock();
+        let connection = connections.get_mut(addr).ok_or("connection was removed")?;
+        // Short consecutive updates can otherwise wait for a delayed TCP ACK.
+        // Keep the normal socket behavior for clients that opt out.
+        connection.subscriptions = subscriptions;
+        if connection.seq_state.is_some() != wants_seq_state {
+            if let Err(e) = connection.stream.set_nodelay(wants_seq_state) {
+                log::warn!("could not set TCP_NODELAY for {addr}: {e}");
+            }
+            connection.seq_state = seq_state.map(|clients| clients.join());
+        }
         Ok(())
     }
 
@@ -95,6 +132,12 @@ impl Connection {
             ServerMessage::ChordResolved { .. } => CHORD_RESOLVED_SUBSCRIPTION,
             ServerMessage::TapDanceResolved { .. } => TAP_DANCE_RESOLVED_SUBSCRIPTION,
             ServerMessage::CapsWordChanged { .. } => CAPS_WORD_CHANGED_SUBSCRIPTION,
+            ServerMessage::SeqState { sequence_id, .. } => {
+                return self
+                    .seq_state
+                    .as_ref()
+                    .is_some_and(|s| s.accepts(*sequence_id));
+            }
             _ => return false,
         };
         self.subscriptions & subscription != 0
@@ -122,6 +165,14 @@ impl ClientStream {
             ClientStream::Tcp(stream) => stream.try_clone().map(ClientStream::Tcp),
             #[cfg(unix)]
             ClientStream::Unix(stream) => stream.try_clone().map(ClientStream::Unix),
+        }
+    }
+
+    fn set_nodelay(&self, enabled: bool) -> std::io::Result<()> {
+        match self {
+            ClientStream::Tcp(stream) => stream.set_nodelay(enabled),
+            #[cfg(unix)]
+            ClientStream::Unix(_) => Ok(()),
         }
     }
 
@@ -761,24 +812,8 @@ fn serve_commands(
                 }
                 match event {
                     ClientMessage::Subscribe(options) => {
-                        let allow_keylogging = kanata.lock().allows_keylogging();
-                        let result = connections
-                            .lock()
-                            .get_mut(&addr)
-                            .ok_or_else(|| "connection was removed".to_string())
-                            .and_then(|connection| {
-                                if !allow_keylogging
-                                    && options
-                                        .iter()
-                                        .any(|s| subscribe_option_is_keylogging(s))
-                                {
-                                    return Err(format!(
-                                        "Subscribed with options {options:?} while danger-tcp-allow-keylogging is false.\n\
-                                         The kanata config must set the option to true to allow this subscribe command."
-                                    ));
-                                }
-                                connection.set_subscriptions(&options)
-                            });
+                        let result =
+                            Connection::set_subscriptions(connections, &addr, kanata, &options);
                         if let Err(msg) = result
                             && !send_response(
                                 &mut stream,
@@ -914,6 +949,7 @@ fn serve_commands(
                             "fake-key".to_string(),
                             "set-mouse".to_string(),
                             "subscribe".to_string(),
+                            "seq-state-next-keys-v1".to_string(),
                             "key-input".to_string(),
                             "caps-word-changed".to_string(),
                             "request-caps-word".to_string(),

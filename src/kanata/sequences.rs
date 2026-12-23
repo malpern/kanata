@@ -92,15 +92,16 @@ pub(super) enum EndSequenceType {
     Overlap,
 }
 
-pub(super) fn do_sequence_press_logic(
-    state: &mut SequenceState,
+/// On completion return the actual matched keys (standard or overlapping).
+pub(super) fn do_sequence_press_logic<'a>(
+    state: &'a mut SequenceState,
     k: &KeyCode,
     mod_mask: u16,
     kbd_out: &mut KbdOut,
     sequences: &kanata_parser::trie::Trie<(u8, u16)>,
     sequence_backtrack_modcancel: bool,
     layout: &mut BorrowedKLayout,
-) -> Result<(), anyhow::Error> {
+) -> Result<Option<&'a [u16]>, anyhow::Error> {
     state.ticks_until_timeout = state.sequence_timeout;
     let osc = OsCode::from(*k);
     state.raw_oscs.push(osc);
@@ -237,50 +238,34 @@ pub(super) fn do_sequence_press_logic(
         }
     }
 
-    // Check for successful sequence termination.
-    if let HasValue((i, j)) = res_overlapped {
-        // First, check for a valid simultaneous completion.
-        // Simultaneous completion should take priority.
-        do_successful_sequence_termination(kbd_out, state, layout, i, j, EndSequenceType::Overlap)?;
+    // A simultaneous completion takes priority over a standard match.
+    let (i, j, kind) = if let HasValue((i, j)) = res_overlapped {
+        (i, j, EndSequenceType::Overlap)
     } else if let HasValue((i, j)) = res {
-        // Try terminating the overlapping and check if simultaneous termination worked.
-        // Simultaneous completion should take priority.
         state.overlapped_sequence.push(KEY_OVERLAP_MARKER);
         if let HasValue((oi, oj)) = sequences.get_or_descendant_exists(&state.overlapped_sequence) {
-            do_successful_sequence_termination(
-                kbd_out,
-                state,
-                layout,
-                oi,
-                oj,
-                EndSequenceType::Overlap,
-            )?;
+            (oi, oj, EndSequenceType::Overlap)
         } else {
-            do_successful_sequence_termination(
-                kbd_out,
-                state,
-                layout,
-                i,
-                j,
-                EndSequenceType::Standard,
-            )?;
+            (i, j, EndSequenceType::Standard)
         }
-    }
-    Ok(())
+    } else {
+        return Ok(None);
+    };
+    do_successful_sequence_termination(kbd_out, state, layout, i, j, kind).map(Some)
 }
 
 use kanata_keyberon::key_code::KeyCode::*;
 
-pub(super) fn do_successful_sequence_termination(
+pub(super) fn do_successful_sequence_termination<'a>(
     kbd_out: &mut KbdOut,
-    state: &mut SequenceState,
+    state: &'a mut SequenceState,
     // The parser already names this shape; spelling the row width out here
     // once let it silently desynchronize from the layout.
     layout: &mut BorrowedKLayout<'_>,
     i: u8,
     j: u16,
     seq_type: EndSequenceType,
-) -> Result<(), anyhow::Error> {
+) -> Result<&'a [u16], anyhow::Error> {
     log::debug!("sequence complete; tapping fake key");
     state.activity = Inactive;
     let sequence = match seq_type {
@@ -349,7 +334,7 @@ pub(super) fn do_successful_sequence_termination(
     }
     layout.event_to_front(Event::Release(i, j));
     layout.event_to_front(Event::Press(i, j));
-    Ok(())
+    Ok(sequence)
 }
 
 pub(super) fn cancel_sequence(state: &mut SequenceState, kbd_out: &mut KbdOut) -> Result<()> {

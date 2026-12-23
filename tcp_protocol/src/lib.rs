@@ -15,7 +15,9 @@ pub const KEY_INPUT: &str = "KeyInput";
 pub const CHORD_RESOLVED: &str = "ChordResolved";
 pub const TAP_DANCE_RESOLVED: &str = "TapDanceResolved";
 pub const CAPS_WORD_CHANGED: &str = "CapsWordChanged";
-pub const VALID_SUBSCRIBE_OPTIONS: [&str; 9] = [
+#[cfg(feature = "seq_state")]
+pub const SEQ_STATE: &str = "SeqState";
+pub const VALID_SUBSCRIBE_OPTIONS: [&str; 9 + cfg!(feature = "seq_state") as usize] = [
     LAYER_CHANGE,
     HOLD_ACTIVATED,
     TAP_ACTIVATED,
@@ -25,7 +27,25 @@ pub const VALID_SUBSCRIBE_OPTIONS: [&str; 9] = [
     CHORD_RESOLVED,
     TAP_DANCE_RESOLVED,
     CAPS_WORD_CHANGED,
+    #[cfg(feature = "seq_state")]
+    SEQ_STATE,
 ];
+
+#[cfg(feature = "seq_state")]
+/// What happened to a leader sequence (`sldr`/`defseq`) to cause a `SeqState` message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SeqPhase {
+    /// A sequence leader action armed (or re-armed) sequence mode.
+    Started,
+    /// The current match or the available next keys changed.
+    Advanced,
+    /// The keys typed completed a `defseq` sequence.
+    Completed,
+    /// Sequence mode ended without a match: invalid key or a cancel action.
+    Cancelled,
+    /// Sequence mode ended because `sequence-timeout` ran out.
+    TimedOut,
+}
 
 /// Messages sent from the server to connected clients.
 #[derive(Debug, Serialize, Deserialize)]
@@ -104,6 +124,17 @@ pub enum ServerMessage {
         action: String,
         t: u64,
     },
+    /// A display-only snapshot of the current leader sequence. Prefix labels
+    /// may repeat when releasing a chord changes which keys are still valid.
+    #[cfg(feature = "seq_state")]
+    SeqState {
+        sequence_id: u64,
+        prefix: String,
+        next_keys: std::sync::Arc<[String]>,
+        phase: SeqPhase,
+        /// Remaining engine ticks for expiring a stale hint after a lost event.
+        remaining_ms: u16,
+    },
     /// Sent when Caps Word turns on or off, whether by its trigger, a key
     /// that ends it, or its timeout.
     CapsWordChanged {
@@ -126,6 +157,10 @@ pub enum LiveKeyAction {
 /// Returns true if the subscribe option logs user typing over TCP
 /// and returns false otherwise.
 pub fn subscribe_option_is_keylogging(opt: &str) -> bool {
+    #[cfg(feature = "seq_state")]
+    if opt == SEQ_STATE {
+        return true;
+    }
     matches!(
         opt,
         TAP_ACTIVATED | HOLD_ACTIVATED | KEY_INPUT | CHORD_RESOLVED | TAP_DANCE_RESOLVED
@@ -381,6 +416,27 @@ mod tests {
             }
             _ => panic!("Expected Subscribe"),
         }
+    }
+
+    #[cfg(feature = "seq_state")]
+    #[test]
+    fn sequence_hints_are_private_and_carry_only_the_next_choices() {
+        assert!(VALID_SUBSCRIBE_OPTIONS.contains(&SEQ_STATE));
+        assert!(subscribe_option_is_keylogging(SEQ_STATE));
+        let event = ServerMessage::SeqState {
+            sequence_id: 3,
+            prefix: "g".to_owned(),
+            next_keys: ["r".to_owned(), "t".to_owned()].into(),
+            phase: SeqPhase::Advanced,
+            remaining_ms: 499,
+        };
+        let json = serde_json::to_string(&event).unwrap();
+        assert_eq!(
+            json,
+            r#"{"SeqState":{"sequence_id":3,"prefix":"g","next_keys":["r","t"],"phase":"Advanced","remaining_ms":499}}"#
+        );
+        let decoded: ServerMessage = serde_json::from_str(&json).unwrap();
+        assert_eq!(json, serde_json::to_string(&decoded).unwrap());
     }
 
     #[test]

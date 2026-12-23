@@ -259,3 +259,285 @@ d:KeyS t:10 d:KeyD t:10 u:KeyS t:10 u:KeyD t:10",
     .to_ascii();
     assert_eq!("outU:μ dn:D outU:μ dn:D", result,);
 }
+
+#[cfg(feature = "tcp_server")]
+mod tcp_seq_state {
+    use super::*;
+    use kanata_tcp_protocol::ServerMessage;
+
+    const CFG: &str = "
+        (defcfg danger-tcp-allow-keylogging yes sequence-timeout 100)
+        (defsrc 0 1)
+        (deflayer base sldr scnl)
+        (defvirtualkeys s1 z s2 y s3 x s4 w)
+        (defseq s1 (g r) s2 (g t) s3 (S-(a b)) s4 (c d))
+    ";
+    const START: &str = r#"Started [] ["S-a", "c", "g"]"#;
+    const G: &str = r#"Advanced [g] ["r", "t"]"#;
+
+    /// Drive the same engine across changes in subscription. A bare key is a tap.
+    fn play(k: &mut Kanata, input: &str) -> Vec<String> {
+        let (tx, rx) = std::sync::mpsc::sync_channel(32);
+        let tx = Some(tx);
+        for step in input.split_whitespace() {
+            if let Some(ms) = step.strip_prefix("t:") {
+                k.tick_ms(ms.parse().unwrap(), &tx).unwrap();
+                continue;
+            }
+            let (key, values): (_, &[_]) = match step.split_once(':') {
+                Some(("d", key)) => (key, &[KeyValue::Press]),
+                Some(("u", key)) => (key, &[KeyValue::Release]),
+                _ => (step, &[KeyValue::Press, KeyValue::Release]),
+            };
+            for &value in values {
+                k.handle_input_event(&KeyEvent::new(str_to_oscode(key).unwrap(), value))
+                    .unwrap();
+                k.tick_ms(4, &tx).unwrap();
+            }
+        }
+        rx.try_iter()
+            .map(|msg| match msg {
+                ServerMessage::SeqState {
+                    phase,
+                    prefix,
+                    next_keys,
+                    ..
+                } => {
+                    format!("{phase:?} [{prefix}] {next_keys:?}")
+                }
+                other => panic!("unexpected notification {other:?}"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn progress_rearm_and_termination() {
+        let _guard = cfg_parse_guard();
+        let mut k = Kanata::new_from_str(CFG, Default::default()).unwrap();
+        let _client = k.seq_notifications.subscribe();
+        assert_eq!(play(&mut k, "0 g r"), [START, G, "Completed [g r] []"]);
+        assert_eq!(play(&mut k, "0 x"), [START, "Cancelled [] []"]);
+        assert_eq!(
+            play(&mut k, "0 g 0 1"),
+            [START, G, START, "Cancelled [] []"]
+        );
+        assert_eq!(play(&mut k, "0 g 1"), [START, G, "Cancelled [g] []"]);
+        assert_eq!(play(&mut k, "0 g t:120"), [START, G, "TimedOut [g] []"]);
+    }
+
+    #[test]
+    fn always_on_starts_on_the_first_key() {
+        let _guard = cfg_parse_guard();
+        let cfg = CFG.replace("(defcfg", "(defcfg sequence-always-on yes");
+        let mut k = Kanata::new_from_str(&cfg, Default::default()).unwrap();
+        let _client = k.seq_notifications.subscribe();
+        // The virtual output z is itself a new key in always-on mode.
+        assert_eq!(
+            play(&mut k, "g r"),
+            [START, G, "Completed [g r] []", START, "Cancelled [] []"]
+        );
+    }
+
+    #[test]
+    fn chord_opener_narrows_the_hints_without_adding_a_label() {
+        let _guard = cfg_parse_guard();
+        let mut k = Kanata::new_from_str(CFG, Default::default()).unwrap();
+        let _client = k.seq_notifications.subscribe();
+        assert_eq!(
+            play(&mut k, "0 d:lsft a b u:lsft"),
+            [
+                START,
+                r#"Advanced [] ["S-a"]"#,
+                r#"Advanced [S-a] ["S-b"]"#,
+                "Completed [S-a S-b] []"
+            ]
+        );
+    }
+
+    #[test]
+    fn overlap_completes_on_release_once() {
+        let _guard = cfg_parse_guard();
+        let cfg = CFG.replace("(c d)", "(O-(c d))");
+        let mut k = Kanata::new_from_str(&cfg, Default::default()).unwrap();
+        let _client = k.seq_notifications.subscribe();
+        let events = play(&mut k, "0 d:d d:c u:d u:c");
+        assert_eq!(events.last().unwrap(), "Completed [d c] []");
+        assert_eq!(
+            events.iter().filter(|e| e.starts_with("Completed")).count(),
+            1
+        );
+        assert!(
+            k.kbd_out
+                .outputs
+                .events
+                .join("\n")
+                .to_ascii()
+                .contains("dn:W")
+        );
+    }
+
+    #[test]
+    fn standard_and_overlap_next_keys_share_a_prefix() {
+        let _guard = cfg_parse_guard();
+        let cfg = CFG.replace("(c d)", "(O-(c d)) s1 (d g)");
+        let mut k = Kanata::new_from_str(&cfg, Default::default()).unwrap();
+        let _client = k.seq_notifications.subscribe();
+        // Holding d allows both matches. Releasing it rules out the chord.
+        let events = play(&mut k, "0 d:d");
+        assert_eq!(&events[1..], [r#"Advanced [d] ["c", "g"]"#]);
+        assert_eq!(play(&mut k, "u:d"), [r#"Advanced [d] ["g"]"#]);
+        assert_eq!(play(&mut k, "g"), ["Completed [d g] []"]);
+    }
+
+    #[test]
+    fn releasing_overlap_keeps_only_the_valid_continuations() {
+        let _guard = cfg_parse_guard();
+        let cfg = CFG.replace("(c d)", "(O-(c d) e) s1 (O-(c d f))");
+        let mut k = Kanata::new_from_str(&cfg, Default::default()).unwrap();
+        let _client = k.seq_notifications.subscribe();
+        let events = play(&mut k, "0 d:c d:d");
+        assert_eq!(events.last().unwrap(), r#"Advanced [c d] ["e", "f"]"#);
+        assert_eq!(play(&mut k, "u:c u:d"), [r#"Advanced [c d] ["e"]"#]);
+        assert_eq!(play(&mut k, "e"), ["Completed [c d e] []"]);
+    }
+
+    #[test]
+    fn next_keys_follow_backtracking_without_exposing_later_steps() {
+        let _guard = cfg_parse_guard();
+        let cfg = CFG.replace("(g r)", "(a b c)").replace("(g t)", "(b g h)");
+        let mut k = Kanata::new_from_str(&cfg, Default::default()).unwrap();
+        let _client = k.seq_notifications.subscribe();
+        assert_eq!(
+            play(&mut k, "0 a b g h"),
+            [
+                r#"Started [] ["S-a", "a", "b", "c"]"#,
+                r#"Advanced [a] ["b"]"#,
+                r#"Advanced [a b] ["c"]"#,
+                r#"Advanced [b g] ["h"]"#,
+                "Completed [b g h] []"
+            ]
+        );
+    }
+
+    #[test]
+    fn next_keys_merge_duplicate_labels_from_both_paths() {
+        let _guard = cfg_parse_guard();
+        let cfg = CFG.replace("(c d)", "(O-(c d)) s1 (d c)");
+        let mut k = Kanata::new_from_str(&cfg, Default::default()).unwrap();
+        let _client = k.seq_notifications.subscribe();
+        assert_eq!(
+            play(&mut k, "0 d:d"),
+            [
+                r#"Started [] ["S-a", "c", "d", "g"]"#,
+                r#"Advanced [d] ["c"]"#
+            ]
+        );
+    }
+
+    #[test]
+    fn successive_overlaps_reveal_only_the_current_group() {
+        let _guard = cfg_parse_guard();
+        let cfg = "(defcfg danger-tcp-allow-keylogging yes)
+            (defsrc 0)(deflayer base sldr)(defvirtualkeys v z)
+            (defseq v (O-(a b c d e f) O-(g h)))";
+        let mut k = Kanata::new_from_str(cfg, Default::default()).unwrap();
+        let _client = k.seq_notifications.subscribe();
+        assert_eq!(
+            play(&mut k, "0 d:f d:a d:e d:b d:c d:d"),
+            [
+                r#"Started [] ["a", "b", "c", "d", "e", "f"]"#,
+                r#"Advanced [f] ["a", "b", "c", "d", "e"]"#,
+                r#"Advanced [f a] ["b", "c", "d", "e"]"#,
+                r#"Advanced [f a e] ["b", "c", "d"]"#,
+                r#"Advanced [f a e b] ["c", "d"]"#,
+                r#"Advanced [f a e b c] ["d"]"#,
+                r#"Advanced [f a e b c d] ["g", "h"]"#,
+            ]
+        );
+        let tail = play(&mut k, "u:f u:a u:e u:b u:c u:d d:h d:g u:h u:g");
+        assert_eq!(tail.last().unwrap(), "Completed [f a e b c d h g] []");
+        assert!(
+            tail.iter()
+                .any(|e| e == r#"Advanced [f a e b c d h] ["g"]"#)
+        );
+    }
+
+    #[test]
+    fn host_grant_after_parsing_and_revocation_apply_to_the_session() {
+        let _guard = cfg_parse_guard();
+        let cfg = CFG.replace("danger-tcp-allow-keylogging yes", "");
+        let mut k = Kanata::new_from_str(&cfg, Default::default()).unwrap();
+        let _client = k.seq_notifications.subscribe();
+        assert!(play(&mut k, "0 g r").is_empty());
+        k.set_host_allows_keylogging(true);
+        assert_eq!(play(&mut k, "0 g"), [START, G]);
+        k.set_host_allows_keylogging(false);
+        assert!(play(&mut k, "r 0 g").is_empty());
+        k.set_host_allows_keylogging(true);
+        assert!(play(&mut k, "r").is_empty());
+        assert_eq!(play(&mut k, "0 g t"), [START, G, "Completed [g t] []"]);
+    }
+
+    #[test]
+    fn first_subscriber_waits_for_a_fresh_leader() {
+        let _guard = cfg_parse_guard();
+        let mut k = Kanata::new_from_str(CFG, Default::default()).unwrap();
+        assert!(play(&mut k, "0 g").is_empty());
+        let first = k.seq_notifications.subscribe();
+        assert!(play(&mut k, "r").is_empty());
+        let second = k.seq_notifications.subscribe();
+        assert_eq!(play(&mut k, "0 g"), [START, G]);
+        drop(first);
+        assert_eq!(play(&mut k, "t"), ["Completed [g t] []"]);
+        assert_eq!(play(&mut k, "0 g"), [START, G]);
+        drop(second);
+        let new_client = k.seq_notifications.subscribe();
+        assert!(play(&mut k, "r").is_empty());
+        assert_eq!(play(&mut k, "0 g r"), [START, G, "Completed [g r] []"]);
+        drop(new_client);
+        assert!(play(&mut k, "0 g r").is_empty());
+    }
+
+    #[test]
+    fn reload_updates_permission_and_next_keys_for_existing_subscribers() {
+        let _guard = cfg_parse_guard();
+        let mut k = Kanata::new_from_str(CFG, Default::default()).unwrap();
+        let _client = k.seq_notifications.subscribe();
+        assert_eq!(play(&mut k, "0 g"), [START, G]);
+
+        let dir = std::env::temp_dir().join(format!(
+            "kanata-seqstate-reload-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id(),
+        ));
+        let reload = |k: &mut Kanata, cfg: &str| {
+            std::fs::create_dir(&dir).unwrap();
+            let path = dir.join("seq.kbd");
+            std::fs::write(&path, cfg).unwrap();
+            k.cfg_paths = vec![path.clone()];
+            let result = k.do_live_reload(&None);
+            std::fs::remove_file(path).unwrap();
+            std::fs::remove_dir(&dir).unwrap();
+            result.unwrap();
+        };
+        reload(&mut k, &CFG.replace("danger-tcp-allow-keylogging yes", ""));
+        assert!(!k.allows_keylogging());
+        assert!(play(&mut k, "r 0 g r").is_empty());
+
+        k.set_host_allows_keylogging(true);
+        reload(
+            &mut k,
+            &CFG.replace("danger-tcp-allow-keylogging yes", "")
+                .replace("(g t)", "(g h)"),
+        );
+        assert!(k.allows_keylogging());
+        assert_eq!(
+            play(&mut k, "0 g h"),
+            [
+                r#"Started [] ["S-a", "c", "g"]"#,
+                r#"Advanced [g] ["h", "r"]"#,
+                "Completed [g h] []",
+            ]
+        );
+    }
+}

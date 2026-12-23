@@ -9,3 +9,7 @@ license = "LGPL-3.0-only"
 serde = { version = "1", features = ["alloc", "derive"], default-features = false }
 serde_derive = "1.0"
 serde_json = { version = "1", features = ["alloc"], default-features = false }
+
+[features]
+default = ["seq_state"]
+seq_state = ["serde/rc"]

@@ -100,6 +100,8 @@ use crate::SocketAddrWrapper;
 use crate::ValidatedArgs;
 use crate::oskbd::{KeyEvent, *};
 #[cfg(feature = "tcp_server")]
+use crate::tcp_server::seq_state::{SeqEvent, SeqNotifications};
+#[cfg(feature = "tcp_server")]
 use crate::tcp_server::simple_sexpr_to_json_array;
 use kanata_parser::cfg;
 use kanata_parser::cfg::list_actions::*;
@@ -383,6 +385,8 @@ pub struct Kanata {
     /// Set by an embedder that authenticates its own control clients; survives reloads.
     #[cfg(feature = "tcp_server")]
     host_allows_keylogging: bool,
+    #[cfg(feature = "tcp_server")]
+    pub(crate) seq_notifications: SeqNotifications,
     #[cfg(all(target_os = "windows", feature = "gui"))]
     /// Various GUI-related options.
     pub gui_opts: CfgOptionsGui,
@@ -689,6 +693,8 @@ impl Kanata {
             danger_tcp_allow_keylogging: cfg.options.tcp_opts.danger_tcp_allow_keylogging,
             #[cfg(feature = "tcp_server")]
             host_allows_keylogging: false,
+            #[cfg(feature = "tcp_server")]
+            seq_notifications: SeqNotifications::new(cfg.options.tcp_opts.sequence_keys),
             #[cfg(all(target_os = "windows", feature = "gui"))]
             gui_opts: cfg.options.gui_opts,
             allow_hardware_repeat: if cfg.options.managed_repeat {
@@ -886,6 +892,8 @@ impl Kanata {
             danger_tcp_allow_keylogging: cfg.options.tcp_opts.danger_tcp_allow_keylogging,
             #[cfg(feature = "tcp_server")]
             host_allows_keylogging: false,
+            #[cfg(feature = "tcp_server")]
+            seq_notifications: SeqNotifications::new(cfg.options.tcp_opts.sequence_keys),
             #[cfg(all(target_os = "windows", feature = "gui"))]
             gui_opts: cfg.options.gui_opts,
             allow_hardware_repeat: if cfg.options.managed_repeat {
@@ -963,12 +971,15 @@ impl Kanata {
         self.danger_tcp_allow_keylogging || self.host_allows_keylogging
     }
 
-    /// Allow events that reveal typing (key input, tap-hold, chord and tap-dance
-    /// resolution) without `danger-tcp-allow-keylogging` in the config. For an
+    /// Allow events that reveal typing (key input, sequence progress, tap-hold,
+    /// chord and tap-dance resolution) without opting in via the config. For an
     /// embedder whose control channel admits only clients it has authenticated.
     #[cfg(feature = "tcp_server")]
     pub fn set_host_allows_keylogging(&mut self, allow: bool) {
         self.host_allows_keylogging = allow;
+        if !self.allows_keylogging() {
+            self.seq_notifications.invalidate();
+        }
     }
 
     pub(crate) fn do_live_reload(&mut self, _tx: &Option<Sender<ServerMessage>>) -> Result<()> {
@@ -1013,6 +1024,8 @@ impl Kanata {
         #[cfg(feature = "tcp_server")]
         {
             self.danger_tcp_allow_keylogging = cfg.options.tcp_opts.danger_tcp_allow_keylogging;
+            self.seq_notifications
+                .reload(cfg.options.tcp_opts.sequence_keys);
         }
         self.max_key_timing_check = cfg.max_key_timing_check;
         // Note: input_devices is intentionally not updated on live reload.
@@ -1421,7 +1434,10 @@ impl Kanata {
         self.handle_move_mouse()?;
         self.handle_gamepad_edges()?;
         self.handle_gamepad_motion()?;
-        self.tick_sequence_state()?;
+        self.tick_sequence_state(
+            #[cfg(feature = "tcp_server")]
+            _tx,
+        )?;
         self.tick_idle_timeout();
         self.tick_physical_idle_timeout();
         self.macro_on_press_cancel_duration = self.macro_on_press_cancel_duration.saturating_sub(1);
@@ -1675,12 +1691,24 @@ impl Kanata {
         Ok(())
     }
 
-    fn tick_sequence_state(&mut self) -> Result<()> {
+    fn tick_sequence_state(
+        &mut self,
+        #[cfg(feature = "tcp_server")] tx: &Option<Sender<ServerMessage>>,
+    ) -> Result<()> {
+        #[cfg(feature = "tcp_server")]
+        let allowed = self.allows_keylogging();
         if let Some(state) = self.sequence_state.get_active() {
             state.ticks_until_timeout -= 1;
             if state.ticks_until_timeout == 0 {
                 log::debug!("sequence timeout; exiting sequence state");
                 cancel_sequence(state, &mut self.kbd_out)?;
+                #[cfg(feature = "tcp_server")]
+                self.seq_notifications.send(
+                    tx,
+                    allowed,
+                    &self.sequences,
+                    SeqEvent::TimedOut(&state.sequence),
+                );
             }
         }
         Ok(())
@@ -1993,18 +2021,29 @@ impl Kanata {
             }
         }
 
+        #[cfg(feature = "tcp_server")]
+        let mut notify_seq = |event: SeqEvent<'_>| {
+            self.seq_notifications
+                .send(_tx, allow_keylogging, &self.sequences, event);
+        };
+
         if cur_keys.is_empty()
             && !self.prev_keys.is_empty()
             && let Some(state) = self.sequence_state.get_active()
         {
             use kanata_parser::trie::GetOrDescendentExistsResult::*;
+            #[cfg(feature = "tcp_server")]
+            let closing_overlap = state
+                .overlapped_sequence
+                .last()
+                .is_some_and(|&key| key & KEY_OVERLAP_MARKER != 0);
             state.overlapped_sequence.push(KEY_OVERLAP_MARKER);
             match self
                 .sequences
                 .get_or_descendant_exists(&state.overlapped_sequence)
             {
                 HasValue((i, j)) => {
-                    do_successful_sequence_termination(
+                    let _completed = do_successful_sequence_termination(
                         &mut self.kbd_out,
                         state,
                         layout,
@@ -2012,6 +2051,8 @@ impl Kanata {
                         j,
                         EndSequenceType::Overlap,
                     )?;
+                    #[cfg(feature = "tcp_server")]
+                    notify_seq(SeqEvent::Completed(_completed));
                 }
                 NotInTrie => {
                     // Overwrite overlapped with non-overlapped tracking
@@ -2021,6 +2062,16 @@ impl Kanata {
                         .extend(state.sequence.iter().copied());
                 }
                 InTrie => {}
+            }
+            // Releasing the last key can rule out overlapping completions
+            // without changing the displayed prefix.
+            #[cfg(feature = "tcp_server")]
+            if closing_overlap && state.is_active() {
+                notify_seq(SeqEvent::Advanced(
+                    &state.sequence,
+                    &state.overlapped_sequence,
+                    state.ticks_until_timeout,
+                ));
             }
         }
 
@@ -2045,10 +2096,12 @@ impl Kanata {
             if self.sequence_always_on && self.sequence_state.is_inactive() {
                 self.sequence_state
                     .activate(self.sequence_input_mode, self.sequence_timeout);
+                #[cfg(feature = "tcp_server")]
+                notify_seq(SeqEvent::Started(self.sequence_timeout));
             }
 
             if let Some(state) = self.sequence_state.get_active() {
-                do_sequence_press_logic(
+                let _completed = do_sequence_press_logic(
                     state,
                     k,
                     get_mod_mask_for_cur_keys(cur_keys),
@@ -2057,6 +2110,18 @@ impl Kanata {
                     self.sequence_backtrack_modcancel,
                     layout,
                 )?;
+                #[cfg(feature = "tcp_server")]
+                if let Some(keys) = _completed {
+                    notify_seq(SeqEvent::Completed(keys));
+                } else if state.is_active() {
+                    notify_seq(SeqEvent::Advanced(
+                        &state.sequence,
+                        &state.overlapped_sequence,
+                        state.ticks_until_timeout,
+                    ));
+                } else {
+                    notify_seq(SeqEvent::Cancelled(&state.sequence));
+                }
             } else {
                 log::debug!("key press     {:?}", k);
 
@@ -2366,15 +2431,17 @@ impl Kanata {
                         if let Some(state) = self.sequence_state.get_active() {
                             log::debug!("pressed cancel sequence key");
                             cancel_sequence(state, &mut self.kbd_out)?;
+                            #[cfg(feature = "tcp_server")]
+                            notify_seq(SeqEvent::Cancelled(&state.sequence));
                         }
                     }
                     CustomAction::SequenceLeader(timeout, input_mode) => {
-                        if self.sequence_state.is_inactive() {
-                            log::debug!("entering sequence mode");
+                        let entering = self.sequence_state.is_inactive();
+                        if entering || *input_mode == SequenceInputMode::HiddenSuppressed {
+                            log::debug!("{} sequence mode", if entering { "entering" } else { "retriggering" });
                             self.sequence_state.activate(*input_mode, *timeout);
-                        } else if *input_mode == SequenceInputMode::HiddenSuppressed {
-                            log::debug!("retriggering sequence mode");
-                            self.sequence_state.activate(*input_mode, *timeout);
+                            #[cfg(feature = "tcp_server")]
+                            notify_seq(SeqEvent::Started(*timeout));
                         }
                     }
                     CustomAction::SequenceNoerase(..) => {}
