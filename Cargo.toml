@@ -57,7 +57,7 @@ web-time = "1.1.0"
 
 kanata-keyberon = { path = "keyberon", version = "1.1130.0" }
 kanata-parser =   { path = "parser", version = "1.1130.0" }
-kanata-tcp-protocol = { path = "tcp_protocol", version = "1.1130.0" }
+kanata-tcp-protocol = { path = "tcp_protocol", version = "1.1130.0", default-features = false }
 
 # Controller input. One crate covers evdev, IOKit and XInput, which is why
 # src/gamepad has no per-OS branches at all.
@@ -136,7 +136,10 @@ regex = { version = "1.10.4", optional = true }
 [features]
 default = ["tcp_server","win_sendinput_send_scancodes", "zippychord"]
 perf_logging = []
-tcp_server = ["dep:serde_json", "kanata-keyberon/tap_hold_tracker"]
+tcp_server = [
+    "dep:serde_json", "kanata-keyberon/tap_hold_tracker",
+    "kanata-parser/seq_candidates", "kanata-tcp-protocol/seq_state",
+]
 win_sendinput_send_scancodes = ["kanata-parser/win_sendinput_send_scancodes"]
 win_llhook_read_scancodes = ["kanata-parser/win_llhook_read_scancodes"]
 winiov2 = ["win_llhook_read_scancodes","win_sendinput_send_scancodes"]

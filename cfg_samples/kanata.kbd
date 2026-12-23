@@ -348,9 +348,10 @@ If you need help, please feel welcome to ask in the GitHub discussions.
   ;; mouse-movement-key mvmt
 
   ;; With TCP enabled, clients can subscribe to events that contain your
-  ;; key outputs. To ensure that users understand what they are opting
-  ;; into, this is disabled by default. This can be enabled via the
-  ;; following configuration:
+  ;; key outputs, including hidden leader sequences and their possible
+  ;; completions. This is disabled by default. Only allow trusted clients.
+  ;; For example, with the option below enabled, a client can send
+  ;; {"Subscribe":["SeqState"]} to follow a sequence after sldr.
   ;;
   ;; danger-tcp-allow-keylogging yes
 )

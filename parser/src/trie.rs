@@ -71,6 +71,7 @@ impl<T> Trie<T> {
         }
     }
 
+    #[cfg(feature = "seq_candidates")]
     /// Returns every key that starts with `prefix`, including `prefix` itself if it is a key.
     pub fn keys_with_prefix<'a>(
         &'a self,
@@ -90,7 +91,7 @@ impl<T> Trie<T> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "seq_candidates"))]
 mod tests {
     use super::*;
 

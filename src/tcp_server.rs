@@ -1,3 +1,6 @@
+#[cfg(feature = "tcp_server")]
+pub(crate) mod seq_state;
+
 use crate::Kanata;
 use crate::oskbd::*;
 
@@ -28,8 +31,6 @@ const MESSAGE_PUSH_SUBSCRIPTION: u8 = 1 << 3;
 #[cfg(feature = "tcp_server")]
 const CONFIG_FILE_RELOAD_SUBSCRIPTION: u8 = 1 << 4;
 #[cfg(feature = "tcp_server")]
-const SEQ_STATE_SUBSCRIPTION: u8 = 1 << 5;
-#[cfg(feature = "tcp_server")]
 const DEFAULT_SUBSCRIPTIONS: u8 =
     LAYER_CHANGE_SUBSCRIPTION | MESSAGE_PUSH_SUBSCRIPTION | CONFIG_FILE_RELOAD_SUBSCRIPTION;
 
@@ -37,6 +38,8 @@ const DEFAULT_SUBSCRIPTIONS: u8 =
 pub struct Connection {
     pub stream: TcpStream,
     subscriptions: u8,
+    // The subscription itself signals interest to the engine. No second bit to keep in sync.
+    seq_state: Option<Arc<()>>,
 }
 
 #[cfg(feature = "tcp_server")]
@@ -45,11 +48,18 @@ impl Connection {
         Self {
             stream,
             subscriptions: DEFAULT_SUBSCRIPTIONS,
+            seq_state: None,
         }
     }
 
-    fn set_subscriptions(&mut self, options: &[String]) -> Result<(), String> {
+    fn set_subscriptions(
+        connections: &Connections,
+        addr: &str,
+        kanata: &Mutex<Kanata>,
+        options: &[String],
+    ) -> Result<(), String> {
         let mut subscriptions = 0;
+        let mut wants_seq_state = false;
         for option in options {
             subscriptions |= match option.as_str() {
                 LAYER_CHANGE => LAYER_CHANGE_SUBSCRIPTION,
@@ -57,7 +67,10 @@ impl Connection {
                 TAP_ACTIVATED => TAP_ACTIVATED_SUBSCRIPTION,
                 MESSAGE_PUSH => MESSAGE_PUSH_SUBSCRIPTION,
                 CONFIG_FILE_RELOAD => CONFIG_FILE_RELOAD_SUBSCRIPTION,
-                SEQ_STATE => SEQ_STATE_SUBSCRIPTION,
+                SEQ_STATE => {
+                    wants_seq_state = true;
+                    continue;
+                }
                 _ => {
                     return Err(format!(
                         "unknown subscription option {option:?}; valid options: {}",
@@ -66,7 +79,22 @@ impl Connection {
                 }
             };
         }
-        self.subscriptions = subscriptions;
+        // Validate the whole replacement before changing anything. Never hold
+        // the engine lock while waiting on a potentially slow socket writer.
+        let seq_state = {
+            let mut k = kanata.lock();
+            if !k.allows_keylogging() && options.iter().any(|s| subscribe_option_is_keylogging(s)) {
+                return Err(format!(
+                    "Subscribed with options {options:?} while danger-tcp-allow-keylogging is false.\n\
+                     The kanata config must set the option to true to allow this subscribe command."
+                ));
+            }
+            wants_seq_state.then(|| k.seq_notifications.subscribe())
+        };
+        let mut connections = connections.lock();
+        let connection = connections.get_mut(addr).ok_or("connection was removed")?;
+        connection.subscriptions = subscriptions;
+        connection.seq_state = seq_state;
         Ok(())
     }
 
@@ -77,7 +105,7 @@ impl Connection {
             ServerMessage::TapActivated { .. } => TAP_ACTIVATED_SUBSCRIPTION,
             ServerMessage::MessagePush { .. } => MESSAGE_PUSH_SUBSCRIPTION,
             ServerMessage::ConfigFileReload { .. } => CONFIG_FILE_RELOAD_SUBSCRIPTION,
-            ServerMessage::SeqState { .. } => SEQ_STATE_SUBSCRIPTION,
+            ServerMessage::SeqState { .. } => return self.seq_state.is_some(),
             _ => return false,
         };
         self.subscriptions & subscription != 0
@@ -278,21 +306,12 @@ impl TcpServer {
                                         log::debug!("tcp server received command: {:?}", event);
                                         match event {
                                             ClientMessage::Subscribe(options) => {
-                                                let allow_keylogging =
-                                                    kanata.lock().allows_keylogging();
-                                                let result = connections
-                                                    .lock()
-                                                    .get_mut(&addr)
-                                                    .ok_or_else(|| {
-                                                        "connection was removed".to_string()
-                                                    })
-                                                    .and_then(|connection| {
-                                                        if !allow_keylogging && options.iter().any(|s| kanata_tcp_protocol::subscribe_option_is_keylogging(s)) {
-                                                            return Err(format!("Subscribed with options {:?} while danger-tcp-allow-keylogging is false.\n\
-                                                                               The kanata config must set the option to true to allow this subscribe command.", options));
-                                                        }
-                                                        connection.set_subscriptions(&options)
-                                                    });
+                                                let result = Connection::set_subscriptions(
+                                                    &connections,
+                                                    &addr,
+                                                    &kanata,
+                                                    &options,
+                                                );
                                                 if let Err(msg) = result
                                                     && !send_response(
                                                         &mut stream,

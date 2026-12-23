@@ -17,7 +17,7 @@ use crate::{Kanata, TcpServer};
 fn seq_state() -> ServerMessage {
     ServerMessage::SeqState {
         prefix: "g".into(),
-        candidates: vec!["g r".into()],
+        candidates: ["g r".into()].into(),
         phase: SeqPhase::Advanced,
     }
 }

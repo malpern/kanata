@@ -92,8 +92,8 @@ enum MsgCommand {
         /// Subscribe to config file reload messages.
         #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
         config_file_reload: bool,
-        /// Subscribe to leader-sequence state messages.
-        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+        /// Include leader-sequence progress (requires danger-tcp-allow-keylogging).
+        #[arg(long)]
         seq_state: bool,
     },
 }
@@ -506,7 +506,7 @@ mod tests {
                     tap_activated: true,
                     message_push: true,
                     config_file_reload: true,
-                    seq_state: true,
+                    seq_state: false,
                 },
                 ClientMessage::RequestLayerNames {} => MsgCommand::ListLayers,
                 ClientMessage::RequestFakeKeyNames {} => MsgCommand::ListFakeKeys,

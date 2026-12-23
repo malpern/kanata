@@ -11,16 +11,19 @@ pub const HOLD_ACTIVATED: &str = "HoldActivated";
 pub const TAP_ACTIVATED: &str = "TapActivated";
 pub const MESSAGE_PUSH: &str = "MessagePush";
 pub const CONFIG_FILE_RELOAD: &str = "ConfigFileReload";
+#[cfg(feature = "seq_state")]
 pub const SEQ_STATE: &str = "SeqState";
-pub const VALID_SUBSCRIBE_OPTIONS: [&str; 6] = [
+pub const VALID_SUBSCRIBE_OPTIONS: [&str; 5 + cfg!(feature = "seq_state") as usize] = [
     LAYER_CHANGE,
     HOLD_ACTIVATED,
     TAP_ACTIVATED,
     MESSAGE_PUSH,
     CONFIG_FILE_RELOAD,
+    #[cfg(feature = "seq_state")]
     SEQ_STATE,
 ];
 
+#[cfg(feature = "seq_state")]
 /// What happened to a leader sequence (`sldr`/`defseq`) to cause a `SeqState` message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SeqPhase {
@@ -88,6 +91,7 @@ pub enum ServerMessage {
     TapActivated {
         key: String,
     },
+    #[cfg(feature = "seq_state")]
     /// Sent whenever leader sequence mode starts, advances or ends.
     /// `prefix` is the keys typed so far, space separated, e.g. `"g r"`.
     /// Keys typed while holding modifiers are written with prefixes, e.g. `"S-a"`.
@@ -95,7 +99,7 @@ pub enum ServerMessage {
     /// (empty unless `phase` is `Started` or `Advanced`), in the same notation.
     SeqState {
         prefix: String,
-        candidates: Vec<String>,
+        candidates: std::sync::Arc<[String]>,
         phase: SeqPhase,
     },
 }
@@ -103,7 +107,11 @@ pub enum ServerMessage {
 /// Returns true if the subscribe option logs user typing over TCP
 /// and returns false otherwise.
 pub fn subscribe_option_is_keylogging(opt: &str) -> bool {
-    matches!(opt, TAP_ACTIVATED | HOLD_ACTIVATED | SEQ_STATE)
+    #[cfg(feature = "seq_state")]
+    if opt == SEQ_STATE {
+        return true;
+    }
+    matches!(opt, TAP_ACTIVATED | HOLD_ACTIVATED)
 }
 
 #[derive(Serialize, Deserialize, Debug)]
@@ -328,11 +336,12 @@ mod tests {
         assert_eq!(json, r#"{"TapActivated":{"key":"a"}}"#);
     }
 
+    #[cfg(feature = "seq_state")]
     #[test]
     fn test_seq_state_json_format() {
         let msg = ServerMessage::SeqState {
             prefix: "g".to_string(),
-            candidates: vec!["g r".to_string(), "g t".to_string()],
+            candidates: ["g r".to_string(), "g t".to_string()].into(),
             phase: SeqPhase::Advanced,
         };
         let json = serde_json::to_string(&msg).unwrap();
@@ -347,13 +356,14 @@ mod tests {
                 phase,
             } => {
                 assert_eq!(prefix, "g");
-                assert_eq!(candidates, ["g r", "g t"]);
+                assert_eq!(&*candidates, ["g r", "g t"]);
                 assert_eq!(phase, SeqPhase::Advanced);
             }
             _ => panic!("Expected SeqState"),
         }
     }
 
+    #[cfg(feature = "seq_state")]
     #[test]
     fn test_seq_state_is_a_valid_keylogging_option() {
         assert!(VALID_SUBSCRIBE_OPTIONS.contains(&SEQ_STATE));

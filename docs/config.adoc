@@ -5235,6 +5235,7 @@ Monitoring permission in System Settings > Privacy & Security.
 
 With TCP enabled,
 clients can subscribe to events that contain your key outputs.
+This includes sequence keys hidden from applications and the list of configured sequences.
 To ensure that users understand what they are opting into,
 this is disabled by default.
 Sending key events over TCP can be enabled
@@ -6000,8 +6001,9 @@ kanata msg -p 7070 event-stream | jq -c 'select(.LayerChange)'
 | `reload-file <PATH> [--skip-wait]`
 | Reload a configuration file. Relative paths are resolved by the kanata process.
 
-| `event-stream`
-| Print every message from kanata as a JSON line until the connection closes, then exit with a non-zero code.
+| `event-stream [--seq-state]`
+| Print subscribed messages as JSON lines until the connection closes, then exit with a non-zero code.
+Pass `--seq-state` to include leader sequence progress.
 |===
 
 Replies are printed as plain text; pass `--json` to print the raw JSON lines instead.
@@ -6166,10 +6168,11 @@ These are sent automatically when events occur:
 
 | `{"SeqState":{"prefix":"g","candidates":["g r","g t"],"phase":"Advanced"}}`
 | Sent when leader sequence mode (<<sequences,`sldr`>>) starts, advances or ends.
-`prefix` is the keys typed so far, separated by spaces, with modifiers written as `S-`, `C-`, `A-`, `AG-` and `M-` prefixes.
-`candidates` lists the `defseq` sequences that `prefix` can still complete, in the same notation.
-`phase` is `Started`, `Advanced`, `Completed`, `Cancelled` or `TimedOut`;
-`candidates` is empty for the last three.
+`prefix` is Kanata's current match, with keys separated by spaces and modifiers written as `S-`, `C-`, `A-`, `AG-` and `M-`.
+Backtracking can shorten the prefix or clear it on an invalid key.
+`candidates` lists matching `defseq` sequences in the same notation, including possible orderings of overlapping keys.
+`phase` is `Started`, `Advanced`, `Completed`, `Cancelled` or `TimedOut`.
+The last three have no candidates.
 |===
 
 By default, a client receives `LayerChange`, `ConfigFileReload` and `MessagePush`.
@@ -6178,6 +6181,13 @@ A client can choose the notifications it receives with
 The list replaces the current selection; an empty list turns all of them off.
 Valid options are `LayerChange`, `ConfigFileReload`, `MessagePush`, `HoldActivated`, `TapActivated` and `SeqState`.
 `HoldActivated`, `TapActivated` and `SeqState` require <<danger-tcp-allow-keylogging>>.
+
+For example, send `{"Subscribe":["SeqState","ConfigFileReload"]}` to follow sequences.
+`Started` has an empty prefix and lists all configured sequences.
+A new leader can restart the sequence.
+Clear any displayed suggestions on completion, cancellation, timeout, reload or disconnection.
+Subscribing does not replay past key presses.
+Run `kanata msg -p 7070 event-stream --seq-state` to see the events from the command line.
 
 ===== Query Responses
 
