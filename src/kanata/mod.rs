@@ -127,6 +127,8 @@ pub use millisecond_counting::*;
 mod scroll;
 use scroll::*;
 
+#[cfg(feature = "tcp_server")]
+pub(crate) mod sequence_menu;
 mod sequences;
 use sequences::*;
 
@@ -971,12 +973,20 @@ impl Kanata {
         self.danger_tcp_allow_keylogging || self.host_allows_keylogging
     }
 
+    #[cfg(feature = "tcp_server")]
+    pub(crate) fn host_allows_keylogging(&self) -> bool {
+        self.host_allows_keylogging
+    }
+
     /// Allow events that reveal typing (key input, sequence progress, tap-hold,
     /// chord and tap-dance resolution) without opting in via the config. For an
     /// embedder whose control channel admits only clients it has authenticated.
     #[cfg(feature = "tcp_server")]
     pub fn set_host_allows_keylogging(&mut self, allow: bool) {
         self.host_allows_keylogging = allow;
+        if !allow {
+            self.seq_notifications.menu.revoke();
+        }
         if !self.allows_keylogging() {
             self.seq_notifications.invalidate();
         }
@@ -1033,6 +1043,10 @@ impl Kanata {
         // This matches behavior of other device configs (macos-dev-names-include, etc.).
         // See: https://github.com/malpern/kanata/issues/13
         self.virtual_keys = cfg.fake_keys;
+        #[cfg(feature = "tcp_server")]
+        if self.seq_notifications.menu.subscribed() {
+            self.configure_sequence_menu();
+        }
         #[cfg(target_os = "windows")]
         {
             self.windows_sync_keystates = cfg.options.windows_opts.windows_sync_keystates;
@@ -1236,6 +1250,13 @@ impl Kanata {
                 Event::Release(0, evc)
             }
             KeyValue::Repeat => {
+                #[cfg(feature = "tcp_server")]
+                if self.seq_notifications.menu.owns(event.code) {
+                    if matches!(event.code, OsCode::KEY_UP | OsCode::KEY_DOWN) {
+                        self.layout.bm().event(Event::Press(0, evc));
+                    }
+                    return Ok(());
+                }
                 let ret = self.handle_repeat(event);
                 return ret;
             }
@@ -1760,7 +1781,42 @@ impl Kanata {
         #[cfg(feature = "tcp_server")]
         let layer_info = &self.layer_info;
         let layout = self.layout.bm();
+        #[cfg(not(feature = "tcp_server"))]
         let custom_event = layout.tick();
+        #[cfg(feature = "tcp_server")]
+        let custom_event = if self.seq_notifications.menu.needs_filter() {
+            self.seq_notifications
+                .menu
+                .restore_timeout_if_detached(layout, &mut self.sequence_state);
+            // One-shot expiry and consumption both clear the timer on
+            // release. Distinguish them while the timer still has a value.
+            if self.seq_notifications.menu.expires(layout) {
+                self.seq_notifications.send(
+                    _tx,
+                    allow_keylogging,
+                    &self.sequences,
+                    SeqEvent::TimedOut(&self.sequence_state.sequence),
+                );
+            }
+            let mut result = Ok(false);
+            let event = layout.tick_with_filter(|layout, event| {
+                result = self.seq_notifications.handle_menu_event(
+                    event,
+                    layout,
+                    &mut self.sequence_state,
+                    &self.sequences,
+                    self.sequence_backtrack_modcancel,
+                    &mut self.kbd_out,
+                    _tx,
+                    allow_keylogging,
+                );
+                !matches!(result, Ok(false))
+            });
+            result?;
+            event
+        } else {
+            layout.tick()
+        };
 
         #[cfg(feature = "tcp_server")]
         if allow_keylogging {
@@ -2441,7 +2497,13 @@ impl Kanata {
                             log::debug!("{} sequence mode", if entering { "entering" } else { "retriggering" });
                             self.sequence_state.activate(*input_mode, *timeout);
                             #[cfg(feature = "tcp_server")]
-                            notify_seq(SeqEvent::Started(*timeout));
+                            notify_seq(if *input_mode == SequenceInputMode::HiddenSuppressed
+                                && !self.sequence_always_on && layout.current_layer() == 0
+                            {
+                                SeqEvent::Leader(*timeout)
+                            } else {
+                                SeqEvent::Started(*timeout)
+                            });
                         }
                     }
                     CustomAction::SequenceNoerase(..) => {}
@@ -2889,6 +2951,8 @@ impl Kanata {
             .record_layer_change(&self.layer_info[cur_layer].name);
         if cur_layer != self.prev_layer {
             let new = self.layer_info[cur_layer].name.clone();
+            #[cfg(feature = "tcp_server")]
+            self.finish_sequence_layer(cur_layer, tx);
             self.prev_layer = cur_layer;
             self.print_layer(cur_layer);
 

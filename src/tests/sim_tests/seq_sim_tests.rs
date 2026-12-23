@@ -287,6 +287,7 @@ mod tcp_seq_state {
             let (key, values): (_, &[_]) = match step.split_once(':') {
                 Some(("d", key)) => (key, &[KeyValue::Press]),
                 Some(("u", key)) => (key, &[KeyValue::Release]),
+                Some(("r", key)) => (key, &[KeyValue::Repeat]),
                 _ => (step, &[KeyValue::Press, KeyValue::Release]),
             };
             for &value in values {
@@ -305,9 +306,121 @@ mod tcp_seq_state {
                 } => {
                     format!("{phase:?} [{prefix}] {next_keys:?}")
                 }
+                ServerMessage::LayerChange { new } => format!("Layer {new}"),
                 other => panic!("unexpected notification {other:?}"),
             })
             .collect()
+    }
+
+    #[test]
+    fn browsing_keeps_authored_controls_and_chords() {
+        let _guard = cfg_parse_guard();
+        let cfg = CFG.replace("(c d)", "(down ret)");
+        let mut k = Kanata::new_from_str(&cfg, Default::default()).unwrap();
+        k.set_host_allows_keylogging(true);
+        let _client = k.seq_notifications.subscribe();
+        let _menu = k.subscribe_sequence_menu();
+        assert_eq!(
+            play(&mut k, "0 down ret").last().unwrap(),
+            "Completed [down enter] []"
+        );
+        assert_eq!(
+            play(&mut k, "0 d:lsft a b u:lsft").last().unwrap(),
+            "Completed [S-a S-b] []"
+        );
+        let cfg = CFG.replace("(c d)", "(O-(c d))");
+        let mut k = Kanata::new_from_str(&cfg, Default::default()).unwrap();
+        k.set_host_allows_keylogging(true);
+        let _client = k.seq_notifications.subscribe();
+        let _menu = k.subscribe_sequence_menu();
+        assert_eq!(
+            play(&mut k, "0 d:c d:d u:d u:c").last().unwrap(),
+            "Completed [c d] []"
+        );
+    }
+
+    #[test]
+    fn browsing_stops_on_disconnect_and_consumes_its_own_releases() {
+        let _guard = cfg_parse_guard();
+        let mut k = Kanata::new_from_str(CFG, Default::default()).unwrap();
+        k.set_host_allows_keylogging(true);
+        let _client = k.seq_notifications.subscribe();
+        let menu = k.subscribe_sequence_menu();
+        assert_eq!(play(&mut k, "0 g d:down r:down"), [START, G, G, G]);
+        assert_eq!(k.seq_notifications.menu.cursor().unwrap().selected, Some(1));
+        drop(menu);
+        assert_eq!(play(&mut k, "u:down esc"), ["Cancelled [] []"]);
+        assert!(
+            !k.seq_notifications
+                .menu
+                .owns(str_to_oscode("down").unwrap())
+        );
+        let _menu = k.subscribe_sequence_menu();
+        assert_eq!(
+            play(&mut k, "0 g up left right"),
+            [START, G, G, r#"Advanced [] ["S-a", "c", "g"]"#, G]
+        );
+        k.set_host_allows_keylogging(false);
+        assert!(!k.seq_notifications.menu.subscribed());
+        assert_eq!(play(&mut k, "down"), ["Cancelled [] []"]);
+    }
+
+    #[test]
+    fn disconnected_browsing_cannot_extend_the_normal_timeout() {
+        let _guard = cfg_parse_guard();
+        let mut k = Kanata::new_from_str(CFG, Default::default()).unwrap();
+        k.set_host_allows_keylogging(true);
+        let _client = k.seq_notifications.subscribe();
+        let menu = k.subscribe_sequence_menu();
+        assert_eq!(play(&mut k, "0 g down t:110"), [START, G, G]);
+        drop(menu);
+        assert_eq!(play(&mut k, "t:110"), ["TimedOut [g] []"]);
+
+        let _menu = k.subscribe_sequence_menu();
+        assert_eq!(play(&mut k, "0 g up t:110"), [START, G, G]);
+        k.set_host_allows_keylogging(false);
+        assert_eq!(play(&mut k, "t:110"), ["TimedOut [g] []"]);
+    }
+
+    #[test]
+    fn destination_actions_win_and_expiry_ends_the_session() {
+        let _guard = cfg_parse_guard();
+        let cfg = "
+            (defsrc 0 down h)
+            (deflayer base (sequence 100 hidden-suppressed) down h)
+            (deflayer nav XX b left)
+            (defvirtualkeys kp-seq-test (one-shot-press 90 (layer-while-held nav)))
+            (defseq kp-seq-test (g r))
+        ";
+        let mut k = Kanata::new_from_str(cfg, Default::default()).unwrap();
+        k.set_host_allows_keylogging(true);
+        let _client = k.seq_notifications.subscribe();
+        let _menu = k.subscribe_sequence_menu();
+        let opened = play(&mut k, "0 g r");
+        assert_eq!(opened[2], r#"Advanced [g r] ["down", "h"]"#);
+        assert_eq!(opened[3], "Layer nav");
+        assert_eq!(play(&mut k, "t:110"), ["TimedOut [g r] []", "Layer base"]);
+        assert_eq!(play(&mut k, "0 g r"), opened);
+        assert_eq!(play(&mut k, "up t:110"), [opened[2].as_str()]);
+        drop(_menu);
+        // Losing the UI cannot leave a 30 second one-shot behind.
+        assert_eq!(play(&mut k, "t:110"), ["TimedOut [g r] []", "Layer base"]);
+        let _menu = k.subscribe_sequence_menu();
+        assert_eq!(play(&mut k, "0 g r"), opened);
+        assert_eq!(
+            play(&mut k, "down t:20"),
+            ["Completed [g r] []", "Layer base"]
+        );
+        assert_eq!(play(&mut k, "0 g r"), opened);
+        assert_eq!(
+            play(&mut k, "up t:110 left esc"),
+            [
+                r#"Advanced [g r] ["down", "h"]"#,
+                r#"Advanced [g] ["r"]"#,
+                "Layer base",
+                "Cancelled [g] []"
+            ]
+        );
     }
 
     #[test]

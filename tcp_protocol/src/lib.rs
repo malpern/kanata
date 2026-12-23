@@ -47,6 +47,16 @@ pub enum SeqPhase {
     TimedOut,
 }
 
+/// Only the authenticated KeyPath session can opt into sequence navigation.
+/// The cursor is an index in the same ordered snapshot, never an action request.
+#[cfg(feature = "seq_state")]
+#[derive(Debug, Serialize, Deserialize)]
+pub struct SeqMenu {
+    pub selected: Option<usize>,
+    pub branches: Vec<usize>,
+    pub layer: Option<String>,
+}
+
 /// Messages sent from the server to connected clients.
 #[derive(Debug, Serialize, Deserialize)]
 pub enum ServerMessage {
@@ -132,6 +142,8 @@ pub enum ServerMessage {
         prefix: String,
         next_keys: std::sync::Arc<[String]>,
         phase: SeqPhase,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        menu: Option<SeqMenu>,
         /// Remaining engine ticks for expiring a stale hint after a lost event.
         remaining_ms: u16,
     },
@@ -428,6 +440,7 @@ mod tests {
             prefix: "g".to_owned(),
             next_keys: ["r".to_owned(), "t".to_owned()].into(),
             phase: SeqPhase::Advanced,
+            menu: None,
             remaining_ms: 499,
         };
         let json = serde_json::to_string(&event).unwrap();

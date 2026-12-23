@@ -1699,10 +1699,15 @@ impl<'a, const C: usize, const R: usize, T: 'a + Copy + std::fmt::Debug> Layout<
     /// Returns the corresponding `CustomEvent`, allowing to manage
     /// custom actions thanks to the `Action::Custom` variant.
     pub fn tick(&mut self) -> CustomEvent<'a, T> {
-        self.tick_layout()
+        self.tick_with_filter(|_, _| false)
     }
 
-    fn tick_layout(&mut self) -> CustomEvent<'a, T> {
+    /// Let an embedder consume an event at its turn in the queue. At this
+    /// point earlier presses, including virtual layer changes, have resolved.
+    pub fn tick_with_filter(
+        &mut self,
+        mut consume: impl FnMut(&mut Self, Event) -> bool,
+    ) -> CustomEvent<'a, T> {
         // Eagerly process released queued custom actions
         // then return; other items will be processed later!
         if let Some(released_custom_event) = self.custom_event_release_queue.pop_front() {
@@ -1778,6 +1783,7 @@ impl<'a, const C: usize, const R: usize, T: 'a + Copy + std::fmt::Debug> Layout<
                         CustomEvent::NoEvent
                     } else {
                         match self.queue.pop_front() {
+                            Some(s) if consume(self, s.event) => CustomEvent::NoEvent,
                             Some(s) => self.dequeue(s),
                             None => CustomEvent::NoEvent,
                         }

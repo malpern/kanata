@@ -52,6 +52,8 @@ pub struct Connection {
     pub stream: ClientStream,
     subscriptions: u16,
     seq_state: Option<seq_state::Subscription>,
+    // A live authenticated subscription owns the menu. Disconnects disarm it.
+    sequence_menu: Option<Arc<()>>,
 }
 
 #[cfg(feature = "tcp_server")]
@@ -61,6 +63,7 @@ impl Connection {
             stream,
             subscriptions: DEFAULT_SUBSCRIPTIONS,
             seq_state: None,
+            sequence_menu: None,
         }
     }
 
@@ -69,9 +72,11 @@ impl Connection {
         addr: &str,
         kanata: &Mutex<Kanata>,
         options: &[String],
+        private_session: bool,
     ) -> Result<(), String> {
         let mut subscriptions = 0;
         let mut wants_seq_state = false;
+        let mut wants_menu = false;
         for option in options {
             subscriptions |= match option.as_str() {
                 LAYER_CHANGE => LAYER_CHANGE_SUBSCRIPTION,
@@ -83,6 +88,10 @@ impl Connection {
                 CHORD_RESOLVED => CHORD_RESOLVED_SUBSCRIPTION,
                 TAP_DANCE_RESOLVED => TAP_DANCE_RESOLVED_SUBSCRIPTION,
                 CAPS_WORD_CHANGED => CAPS_WORD_CHANGED_SUBSCRIPTION,
+                "SeqBrowse" => {
+                    wants_menu = true;
+                    continue;
+                }
                 SEQ_STATE => {
                     wants_seq_state = true;
                     continue;
@@ -97,7 +106,7 @@ impl Connection {
         }
         // Validate the whole replacement before changing anything. Never hold
         // the engine lock while waiting on a potentially slow socket writer.
-        let seq_state = {
+        let (seq_state, menu) = {
             let mut k = kanata.lock();
             if !k.allows_keylogging() && options.iter().any(|s| subscribe_option_is_keylogging(s)) {
                 return Err(format!(
@@ -105,13 +114,25 @@ impl Connection {
                      The kanata config must set the option to true to allow this subscribe command."
                 ));
             }
-            wants_seq_state.then(|| k.seq_notifications.subscribe())
+            let menu = if wants_menu {
+                if !private_session || !wants_seq_state || !k.host_allows_keylogging() {
+                    return Err("SeqBrowse requires the private host and SeqState".into());
+                }
+                Some(k.subscribe_sequence_menu())
+            } else {
+                None
+            };
+            (
+                wants_seq_state.then(|| k.seq_notifications.subscribe()),
+                menu,
+            )
         };
         let mut connections = connections.lock();
         let connection = connections.get_mut(addr).ok_or("connection was removed")?;
         // Short consecutive updates can otherwise wait for a delayed TCP ACK.
         // Keep the normal socket behavior for clients that opt out.
         connection.subscriptions = subscriptions;
+        connection.sequence_menu = menu;
         if connection.seq_state.is_some() != wants_seq_state {
             if let Err(e) = connection.stream.set_nodelay(wants_seq_state) {
                 log::warn!("could not set TCP_NODELAY for {addr}: {e}");
@@ -812,8 +833,13 @@ fn serve_commands(
                 }
                 match event {
                     ClientMessage::Subscribe(options) => {
-                        let result =
-                            Connection::set_subscriptions(connections, &addr, kanata, &options);
+                        let result = Connection::set_subscriptions(
+                            connections,
+                            &addr,
+                            kanata,
+                            &options,
+                            policy.restrict_commands,
+                        );
                         if let Err(msg) = result
                             && !send_response(
                                 &mut stream,
@@ -956,6 +982,9 @@ fn serve_commands(
                         ];
                         if policy.restrict_commands {
                             capabilities.retain(|capability| capability != "set-mouse");
+                            if kanata.lock().host_allows_keylogging() {
+                                capabilities.push("seq-browse-v1".into());
+                            }
                         }
                         let msg = ServerMessage::HelloOk {
                             version,

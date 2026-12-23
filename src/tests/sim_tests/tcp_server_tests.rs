@@ -242,6 +242,7 @@ fn sequence_start() -> ServerMessage {
         sequence_id: 1,
         prefix: String::new(),
         phase: SeqPhase::Started,
+        menu: None,
         next_keys: ["g".to_owned()].into(),
         remaining_ms: 500,
     }

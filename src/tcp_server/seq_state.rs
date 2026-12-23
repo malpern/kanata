@@ -1,6 +1,7 @@
 //! Leader progress is derived from the engine's existing matches. No second
 //! sequence state machine and no pending transitions to drain on idle ticks.
 use super::{HashMap, Sender};
+use crate::kanata::sequence_menu as menu;
 use kanata_keyberon::key_code::KeyCode;
 use kanata_parser::cfg::KeySeqsToFKeys;
 use kanata_parser::keys::OsCode;
@@ -12,7 +13,9 @@ use std::sync::{Arc, Weak};
 /// Borrow the matcher's buffers until we know that a client wants this event.
 pub(crate) enum SeqEvent<'a> {
     Started(u16),
+    Leader(u16),
     Advanced(&'a [u16], &'a [u16], u16),
+    Cursor(&'a [u16], u16),
     Completed(&'a [u16]),
     Cancelled(&'a [u16]),
     TimedOut(&'a [u16]),
@@ -59,8 +62,9 @@ pub(crate) struct SeqNotifications {
     clients: Weak<Clients>,
     sequence_id: u64,
     tracking: bool,
+    pub(crate) menu: menu::SequenceMenu,
     // All distinct encoded elements, before expanding overlapping chords.
-    keys: Box<[u16]>,
+    pub(crate) keys: Box<[u16]>,
     hints: HashMap<Vec<u16>, Arc<[String]>>,
     cached_elements: usize,
 }
@@ -87,6 +91,7 @@ impl SeqNotifications {
     }
 
     pub(crate) fn invalidate(&mut self) {
+        self.menu.close();
         self.tracking = false;
         if let Some(clients) = self.clients.upgrade() {
             clients
@@ -113,10 +118,14 @@ impl SeqNotifications {
         let Some((tx, clients)) = tx.as_ref().filter(|_| allowed).zip(self.clients.upgrade())
         else {
             self.tracking = false;
+            self.menu.close();
             return;
         };
-        let (phase, prefix, next_keys, remaining_ms) = match event {
-            Started(remaining) => {
+        let interactive = matches!(event, Leader(_));
+        let moving = matches!(event, Cursor(..));
+        let (mut phase, prefix, mut next_keys, mut remaining_ms) = match event {
+            Started(remaining) | Leader(remaining) => {
+                self.menu.start(interactive);
                 self.sequence_id += 1;
                 clients.latest.store(self.sequence_id, Ordering::Relaxed);
                 (
@@ -133,19 +142,38 @@ impl SeqNotifications {
                 self.next_keys(sequences, keys, overlap),
                 remaining,
             ),
+            Cursor(keys, remaining) => (
+                SeqPhase::Advanced,
+                keys,
+                self.menu.displayed_keys(),
+                remaining,
+            ),
             Completed(keys) => (SeqPhase::Completed, keys, Arc::default(), 0),
             Cancelled(keys) => (SeqPhase::Cancelled, keys, Arc::default(), 0),
             TimedOut(keys) => (SeqPhase::TimedOut, keys, Arc::default(), 0),
+        };
+        let menu = if moving {
+            self.menu.cursor()
+        } else {
+            self.menu.snapshot(
+                sequences,
+                &mut phase,
+                prefix,
+                &mut next_keys,
+                &mut remaining_ms,
+            )
         };
         self.tracking = matches!(phase, SeqPhase::Started | SeqPhase::Advanced);
         if let Err(error) = tx.try_send(ServerMessage::SeqState {
             sequence_id: self.sequence_id,
             remaining_ms,
             phase,
+            menu,
             prefix: render_sequence(prefix),
             next_keys,
         }) {
             // Never follow a dropped start with an orphaned tail.
+            self.menu.close();
             if phase == SeqPhase::Started {
                 self.tracking = false;
             }
@@ -364,6 +392,7 @@ mod tests {
             rx.try_recv(),
             Ok(ServerMessage::SeqState {
                 phase: SeqPhase::Started,
+                menu: None,
                 ..
             })
         ));
@@ -397,11 +426,12 @@ mod tests {
                 remaining_ms: 500,
                 prefix: String::new(),
                 phase: SeqPhase::Started,
+                menu: None,
                 next_keys: Arc::default(),
             })
         };
         let replace =
-            |options: &[String]| Connection::set_subscriptions(&clients, &addr, &k, options);
+            |options: &[String]| Connection::set_subscriptions(&clients, &addr, &k, options, false);
         let immediate = || match &clients.lock()[&addr].stream {
             crate::tcp_server::ClientStream::Tcp(s) => s.nodelay().unwrap(),
             #[cfg(unix)]
@@ -412,6 +442,20 @@ mod tests {
         assert!(replace(&[SEQ_STATE.into(), "invalid".into()]).is_err());
         assert_eq!(count(), 0);
         replace(&[SEQ_STATE.into(), SEQ_STATE.into()]).unwrap();
+        let browse = [SEQ_STATE.into(), "SeqBrowse".into()];
+        // Config permission alone never grants interactive input, nor can
+        // a TCP client request it when the host has enabled private events.
+        let session =
+            |options: &[String]| Connection::set_subscriptions(&clients, &addr, &k, options, true);
+        assert!(session(&browse).is_err());
+        k.lock().set_host_allows_keylogging(true);
+        assert!(replace(&browse).is_err());
+        assert!(session(&browse[1..]).is_err());
+        assert!(!k.lock().seq_notifications.menu.subscribed());
+        session(&browse).unwrap();
+        assert!(k.lock().seq_notifications.menu.subscribed());
+        replace(&[SEQ_STATE.into()]).unwrap();
+        assert!(!k.lock().seq_notifications.menu.subscribed());
         assert!(replace(&["invalid".into()]).is_err());
         assert_eq!(count(), 1);
         assert!(enabled());
