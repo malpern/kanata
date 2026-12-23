@@ -1687,6 +1687,11 @@ impl Kanata {
             && let Some(state) = self.sequence_state.get_active()
         {
             use kanata_parser::trie::GetOrDescendentExistsResult::*;
+            #[cfg(feature = "tcp_server")]
+            let closing_overlap = state
+                .overlapped_sequence
+                .last()
+                .is_some_and(|&key| key & KEY_OVERLAP_MARKER != 0);
             state.overlapped_sequence.push(KEY_OVERLAP_MARKER);
             match self
                 .sequences
@@ -1712,6 +1717,15 @@ impl Kanata {
                         .extend(state.sequence.iter().copied());
                 }
                 InTrie => {}
+            }
+            // Releasing the last key can rule out overlapping completions
+            // without changing the displayed prefix.
+            #[cfg(feature = "tcp_server")]
+            if closing_overlap && state.is_active() {
+                notify_seq(SeqEvent::Advanced(
+                    &state.sequence,
+                    &state.overlapped_sequence,
+                ));
             }
         }
 

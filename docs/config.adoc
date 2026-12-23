@@ -6185,6 +6185,7 @@ Valid options are `LayerChange`, `ConfigFileReload`, `MessagePush`, `HoldActivat
 For example, send `{"Subscribe":["SeqState","ConfigFileReload"]}` to follow sequences.
 `Started` has an empty prefix and lists all configured sequences.
 A new leader can restart the sequence.
+Releasing overlapping keys may update the candidates without changing the prefix.
 Clear any displayed suggestions on completion, cancellation, timeout, reload or disconnection.
 Subscribing does not replay past key presses.
 Run `kanata msg -p 7070 event-stream --seq-state` to see the events from the command line.

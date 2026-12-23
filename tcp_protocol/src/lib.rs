@@ -29,7 +29,7 @@ pub const VALID_SUBSCRIBE_OPTIONS: [&str; 5 + cfg!(feature = "seq_state") as usi
 pub enum SeqPhase {
     /// A sequence leader action armed (or re-armed) sequence mode.
     Started,
-    /// A key was added to the sequence and more keys are needed to finish it.
+    /// The current match advanced or releasing overlapping keys narrowed its candidates.
     Advanced,
     /// The keys typed completed a `defseq` sequence.
     Completed,

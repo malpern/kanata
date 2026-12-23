@@ -93,6 +93,13 @@ impl Connection {
         };
         let mut connections = connections.lock();
         let connection = connections.get_mut(addr).ok_or("connection was removed")?;
+        // Short consecutive updates can otherwise wait for a delayed TCP ACK.
+        // Keep the normal socket behavior for clients that opt out.
+        if connection.seq_state.is_some() != wants_seq_state
+            && let Err(e) = connection.stream.set_nodelay(wants_seq_state)
+        {
+            log::warn!("could not set TCP_NODELAY for {addr}: {e}");
+        }
         connection.subscriptions = subscriptions;
         connection.seq_state = seq_state;
         Ok(())

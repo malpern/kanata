@@ -257,16 +257,20 @@ mod tests {
         };
         let replace =
             |options: &[String]| Connection::set_subscriptions(&clients, &addr, &k, options);
+        let immediate = || clients.lock()[&addr].stream.nodelay().unwrap();
         assert_eq!(count(), 0);
+        assert!(!immediate());
         assert!(replace(&[SEQ_STATE.into(), "invalid".into()]).is_err());
         assert_eq!(count(), 0);
         replace(&[SEQ_STATE.into(), SEQ_STATE.into()]).unwrap();
         assert!(replace(&["invalid".into()]).is_err());
         assert_eq!(count(), 1);
         assert!(enabled());
+        assert!(immediate());
         replace(&[]).unwrap();
         assert_eq!(count(), 0);
         assert!(!enabled());
+        assert!(!immediate());
         replace(&[SEQ_STATE.into()]).unwrap();
         clients.lock().remove(&addr);
         assert_eq!(count(), 0);

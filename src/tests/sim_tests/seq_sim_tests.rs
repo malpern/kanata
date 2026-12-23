@@ -380,11 +380,26 @@ mod tcp_seq_state {
         let cfg = CFG.replace("(c d)", "(O-(c d)) s1 (d g)");
         let mut k = Kanata::new_from_str(&cfg, Default::default()).unwrap();
         let _client = k.seq_notifications.subscribe();
-        let events = play(&mut k, "0 d g");
+        // Holding d allows both matches. Releasing it rules out the chord.
+        let events = play(&mut k, "0 d:d");
+        assert_eq!(&events[1..], [r#"Advanced [d] ["d c", "d g"]"#]);
+        assert_eq!(play(&mut k, "u:d"), [r#"Advanced [d] ["d g"]"#]);
+        assert_eq!(play(&mut k, "g"), ["Completed [d g] []"]);
+    }
+
+    #[test]
+    fn releasing_overlap_keeps_only_the_valid_continuations() {
+        let _guard = CFG_PARSE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let cfg = CFG.replace("(c d)", "(O-(c d) e) s1 (O-(c d f))");
+        let mut k = Kanata::new_from_str(&cfg, Default::default()).unwrap();
+        let _client = k.seq_notifications.subscribe();
+        let events = play(&mut k, "0 d:c d:d");
         assert_eq!(
-            &events[1..],
-            [r#"Advanced [d] ["d c", "d g"]"#, "Completed [d g] []"]
+            events.last().unwrap(),
+            r#"Advanced [c d] ["c d e", "c d f"]"#
         );
+        assert_eq!(play(&mut k, "u:c u:d"), [r#"Advanced [c d] ["c d e"]"#]);
+        assert_eq!(play(&mut k, "e"), ["Completed [c d e] []"]);
     }
 
     #[test]
