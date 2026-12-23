@@ -39,7 +39,7 @@ pub struct Connection {
     pub stream: TcpStream,
     subscriptions: u8,
     // The subscription itself signals interest to the engine. No second bit to keep in sync.
-    seq_state: Option<Arc<()>>,
+    seq_state: Option<seq_state::Subscription>,
 }
 
 #[cfg(feature = "tcp_server")]
@@ -95,13 +95,13 @@ impl Connection {
         let connection = connections.get_mut(addr).ok_or("connection was removed")?;
         // Short consecutive updates can otherwise wait for a delayed TCP ACK.
         // Keep the normal socket behavior for clients that opt out.
-        if connection.seq_state.is_some() != wants_seq_state
-            && let Err(e) = connection.stream.set_nodelay(wants_seq_state)
-        {
-            log::warn!("could not set TCP_NODELAY for {addr}: {e}");
-        }
         connection.subscriptions = subscriptions;
-        connection.seq_state = seq_state;
+        if connection.seq_state.is_some() != wants_seq_state {
+            if let Err(e) = connection.stream.set_nodelay(wants_seq_state) {
+                log::warn!("could not set TCP_NODELAY for {addr}: {e}");
+            }
+            connection.seq_state = seq_state.map(|clients| clients.join());
+        }
         Ok(())
     }
 
@@ -112,7 +112,12 @@ impl Connection {
             ServerMessage::TapActivated { .. } => TAP_ACTIVATED_SUBSCRIPTION,
             ServerMessage::MessagePush { .. } => MESSAGE_PUSH_SUBSCRIPTION,
             ServerMessage::ConfigFileReload { .. } => CONFIG_FILE_RELOAD_SUBSCRIPTION,
-            ServerMessage::SeqState { .. } => return self.seq_state.is_some(),
+            ServerMessage::SeqState { sequence_id, .. } => {
+                return self
+                    .seq_state
+                    .as_ref()
+                    .is_some_and(|s| s.accepts(*sequence_id));
+            }
             _ => return false,
         };
         self.subscriptions & subscription != 0

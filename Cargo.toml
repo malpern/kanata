@@ -138,7 +138,7 @@ default = ["tcp_server","win_sendinput_send_scancodes", "zippychord"]
 perf_logging = []
 tcp_server = [
     "dep:serde_json", "kanata-keyberon/tap_hold_tracker",
-    "kanata-parser/seq_candidates", "kanata-tcp-protocol/seq_state",
+    "kanata-parser/seq_next_keys", "kanata-tcp-protocol/seq_state",
 ]
 win_sendinput_send_scancodes = ["kanata-parser/win_sendinput_send_scancodes"]
 win_llhook_read_scancodes = ["kanata-parser/win_llhook_read_scancodes"]

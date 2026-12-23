@@ -862,7 +862,12 @@ pub fn parse_cfg_raw_string(
         .iter()
         .filter(gen_first_atom_filter("defseq"))
         .collect::<Vec<_>>();
-    let sequences = parse_sequences(&sequence_exprs, s)?;
+    let sequences = parse_sequences(
+        &sequence_exprs,
+        s,
+        #[cfg(feature = "seq_next_keys")]
+        &mut cfg.tcp_opts,
+    )?;
 
     let alias_exprs = spanned_root_exprs
         .iter()

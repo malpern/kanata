@@ -76,7 +76,7 @@ use crate::SocketAddrWrapper;
 use crate::ValidatedArgs;
 use crate::oskbd::{KeyEvent, *};
 #[cfg(feature = "tcp_server")]
-use crate::tcp_server::seq_state::SeqEvent;
+use crate::tcp_server::seq_state::{SeqEvent, SeqNotifications};
 #[cfg(feature = "tcp_server")]
 use crate::tcp_server::simple_sexpr_to_json_array;
 use kanata_parser::cfg;
@@ -348,7 +348,7 @@ pub struct Kanata {
     #[cfg(feature = "tcp_server")]
     danger_tcp_allow_keylogging: bool,
     #[cfg(feature = "tcp_server")]
-    pub(crate) seq_notifications: crate::tcp_server::seq_state::SeqNotifications,
+    pub(crate) seq_notifications: SeqNotifications,
     #[cfg(all(target_os = "windows", feature = "gui"))]
     /// Various GUI-related options.
     pub gui_opts: CfgOptionsGui,
@@ -602,7 +602,7 @@ impl Kanata {
             #[cfg(feature = "tcp_server")]
             danger_tcp_allow_keylogging: cfg.options.tcp_opts.danger_tcp_allow_keylogging,
             #[cfg(feature = "tcp_server")]
-            seq_notifications: Default::default(),
+            seq_notifications: SeqNotifications::new(cfg.options.tcp_opts.sequence_keys),
             #[cfg(all(target_os = "windows", feature = "gui"))]
             gui_opts: cfg.options.gui_opts,
             allow_hardware_repeat: cfg.options.allow_hardware_repeat,
@@ -772,7 +772,7 @@ impl Kanata {
             #[cfg(feature = "tcp_server")]
             danger_tcp_allow_keylogging: cfg.options.tcp_opts.danger_tcp_allow_keylogging,
             #[cfg(feature = "tcp_server")]
-            seq_notifications: Default::default(),
+            seq_notifications: SeqNotifications::new(cfg.options.tcp_opts.sequence_keys),
             #[cfg(all(target_os = "windows", feature = "gui"))]
             gui_opts: cfg.options.gui_opts,
             allow_hardware_repeat: cfg.options.allow_hardware_repeat,
@@ -849,7 +849,8 @@ impl Kanata {
         #[cfg(feature = "tcp_server")]
         {
             self.danger_tcp_allow_keylogging = cfg.options.tcp_opts.danger_tcp_allow_keylogging;
-            self.seq_notifications.reload();
+            self.seq_notifications
+                .reload(cfg.options.tcp_opts.sequence_keys);
         }
         self.max_key_timing_check = cfg.max_key_timing_check;
         // Note: input_devices is intentionally not updated on live reload.

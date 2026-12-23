@@ -272,8 +272,8 @@ mod tcp_seq_state {
         (defvirtualkeys s1 z s2 y s3 x s4 w)
         (defseq s1 (g r) s2 (g t) s3 (S-(a b)) s4 (c d))
     ";
-    const START: &str = r#"Started [] ["S-a S-b", "c d", "g r", "g t"]"#;
-    const G: &str = r#"Advanced [g] ["g r", "g t"]"#;
+    const START: &str = r#"Started [] ["S-a", "c", "g"]"#;
+    const G: &str = r#"Advanced [g] ["r", "t"]"#;
 
     /// Drive the same engine across changes in subscription. A bare key is a tap.
     fn play(k: &mut Kanata, input: &str) -> Vec<String> {
@@ -300,9 +300,10 @@ mod tcp_seq_state {
                 ServerMessage::SeqState {
                     phase,
                     prefix,
-                    candidates,
+                    next_keys,
+                    ..
                 } => {
-                    format!("{phase:?} [{prefix}] {candidates:?}")
+                    format!("{phase:?} [{prefix}] {next_keys:?}")
                 }
                 other => panic!("unexpected notification {other:?}"),
             })
@@ -338,7 +339,7 @@ mod tcp_seq_state {
     }
 
     #[test]
-    fn chord_opener_is_not_a_separate_step() {
+    fn chord_opener_narrows_the_hints_without_adding_a_label() {
         let _guard = CFG_PARSE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         let mut k = Kanata::new_from_str(CFG, Default::default()).unwrap();
         let _client = k.seq_notifications.subscribe();
@@ -346,7 +347,8 @@ mod tcp_seq_state {
             play(&mut k, "0 d:lsft a b u:lsft"),
             [
                 START,
-                r#"Advanced [S-a] ["S-a S-b"]"#,
+                r#"Advanced [] ["S-a"]"#,
+                r#"Advanced [S-a] ["S-b"]"#,
                 "Completed [S-a S-b] []"
             ]
         );
@@ -375,15 +377,15 @@ mod tcp_seq_state {
     }
 
     #[test]
-    fn standard_and_overlap_candidates_share_a_prefix() {
+    fn standard_and_overlap_next_keys_share_a_prefix() {
         let _guard = CFG_PARSE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         let cfg = CFG.replace("(c d)", "(O-(c d)) s1 (d g)");
         let mut k = Kanata::new_from_str(&cfg, Default::default()).unwrap();
         let _client = k.seq_notifications.subscribe();
         // Holding d allows both matches. Releasing it rules out the chord.
         let events = play(&mut k, "0 d:d");
-        assert_eq!(&events[1..], [r#"Advanced [d] ["d c", "d g"]"#]);
-        assert_eq!(play(&mut k, "u:d"), [r#"Advanced [d] ["d g"]"#]);
+        assert_eq!(&events[1..], [r#"Advanced [d] ["c", "g"]"#]);
+        assert_eq!(play(&mut k, "u:d"), [r#"Advanced [d] ["g"]"#]);
         assert_eq!(play(&mut k, "g"), ["Completed [d g] []"]);
     }
 
@@ -394,12 +396,70 @@ mod tcp_seq_state {
         let mut k = Kanata::new_from_str(&cfg, Default::default()).unwrap();
         let _client = k.seq_notifications.subscribe();
         let events = play(&mut k, "0 d:c d:d");
-        assert_eq!(
-            events.last().unwrap(),
-            r#"Advanced [c d] ["c d e", "c d f"]"#
-        );
-        assert_eq!(play(&mut k, "u:c u:d"), [r#"Advanced [c d] ["c d e"]"#]);
+        assert_eq!(events.last().unwrap(), r#"Advanced [c d] ["e", "f"]"#);
+        assert_eq!(play(&mut k, "u:c u:d"), [r#"Advanced [c d] ["e"]"#]);
         assert_eq!(play(&mut k, "e"), ["Completed [c d e] []"]);
+    }
+
+    #[test]
+    fn next_keys_follow_backtracking_without_exposing_later_steps() {
+        let _guard = CFG_PARSE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let cfg = CFG.replace("(g r)", "(a b c)").replace("(g t)", "(b g h)");
+        let mut k = Kanata::new_from_str(&cfg, Default::default()).unwrap();
+        let _client = k.seq_notifications.subscribe();
+        assert_eq!(
+            play(&mut k, "0 a b g h"),
+            [
+                r#"Started [] ["S-a", "a", "b", "c"]"#,
+                r#"Advanced [a] ["b"]"#,
+                r#"Advanced [a b] ["c"]"#,
+                r#"Advanced [b g] ["h"]"#,
+                "Completed [b g h] []"
+            ]
+        );
+    }
+
+    #[test]
+    fn next_keys_merge_duplicate_labels_from_both_paths() {
+        let _guard = CFG_PARSE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let cfg = CFG.replace("(c d)", "(O-(c d)) s1 (d c)");
+        let mut k = Kanata::new_from_str(&cfg, Default::default()).unwrap();
+        let _client = k.seq_notifications.subscribe();
+        assert_eq!(
+            play(&mut k, "0 d:d"),
+            [
+                r#"Started [] ["S-a", "c", "d", "g"]"#,
+                r#"Advanced [d] ["c"]"#
+            ]
+        );
+    }
+
+    #[test]
+    fn successive_overlaps_reveal_only_the_current_group() {
+        let _guard = CFG_PARSE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let cfg = "(defcfg danger-tcp-allow-keylogging yes)
+            (defsrc 0)(deflayer base sldr)(defvirtualkeys v z)
+            (defseq v (O-(a b c d e f) O-(g h)))";
+        let mut k = Kanata::new_from_str(cfg, Default::default()).unwrap();
+        let _client = k.seq_notifications.subscribe();
+        assert_eq!(
+            play(&mut k, "0 d:f d:a d:e d:b d:c d:d"),
+            [
+                r#"Started [] ["a", "b", "c", "d", "e", "f"]"#,
+                r#"Advanced [f] ["a", "b", "c", "d", "e"]"#,
+                r#"Advanced [f a] ["b", "c", "d", "e"]"#,
+                r#"Advanced [f a e] ["b", "c", "d"]"#,
+                r#"Advanced [f a e b] ["c", "d"]"#,
+                r#"Advanced [f a e b c] ["d"]"#,
+                r#"Advanced [f a e b c d] ["g", "h"]"#,
+            ]
+        );
+        let tail = play(&mut k, "u:f u:a u:e u:b u:c u:d d:h d:g u:h u:g");
+        assert_eq!(tail.last().unwrap(), "Completed [f a e b c d h g] []");
+        assert!(
+            tail.iter()
+                .any(|e| e == r#"Advanced [f a e b c d h] ["g"]"#)
+        );
     }
 
     #[test]
@@ -423,7 +483,7 @@ mod tcp_seq_state {
     }
 
     #[test]
-    fn reload_updates_permission_and_candidates_for_existing_subscribers() {
+    fn reload_updates_permission_and_next_keys_for_existing_subscribers() {
         let _guard = CFG_PARSE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         let mut k = Kanata::new_from_str(CFG, Default::default()).unwrap();
         let _client = k.seq_notifications.subscribe();
@@ -450,8 +510,8 @@ mod tcp_seq_state {
         assert_eq!(
             play(&mut k, "0 g h"),
             [
-                r#"Started [] ["S-a S-b", "c d", "g h", "g r"]"#,
-                r#"Advanced [g] ["g h", "g r"]"#,
+                r#"Started [] ["S-a", "c", "g"]"#,
+                r#"Advanced [g] ["h", "r"]"#,
                 "Completed [g h] []",
             ]
         );

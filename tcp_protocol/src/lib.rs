@@ -29,7 +29,7 @@ pub const VALID_SUBSCRIBE_OPTIONS: [&str; 5 + cfg!(feature = "seq_state") as usi
 pub enum SeqPhase {
     /// A sequence leader action armed (or re-armed) sequence mode.
     Started,
-    /// The current match advanced or releasing overlapping keys narrowed its candidates.
+    /// The current match or the available next keys changed.
     Advanced,
     /// The keys typed completed a `defseq` sequence.
     Completed,
@@ -93,13 +93,16 @@ pub enum ServerMessage {
     },
     #[cfg(feature = "seq_state")]
     /// Sent whenever leader sequence mode starts, advances or ends.
-    /// `prefix` is the keys typed so far, space separated, e.g. `"g r"`.
+    /// `prefix` is the current match, e.g. `"g r"`. Backtracking can change it.
     /// Keys typed while holding modifiers are written with prefixes, e.g. `"S-a"`.
-    /// `candidates` lists the configured sequences that `prefix` can still complete
-    /// (empty unless `phase` is `Started` or `Advanced`), in the same notation.
+    /// `next_keys` lists distinct next key labels in sorted order. Terminal
+    /// events have an empty list. Labels are display hints, not binding IDs.
     SeqState {
+        /// Local queue metadata. Never sent to clients.
+        #[serde(skip)]
+        sequence_id: u64,
         prefix: String,
-        candidates: std::sync::Arc<[String]>,
+        next_keys: std::sync::Arc<[String]>,
         phase: SeqPhase,
     },
 }
@@ -340,23 +343,26 @@ mod tests {
     #[test]
     fn test_seq_state_json_format() {
         let msg = ServerMessage::SeqState {
+            sequence_id: 42,
             prefix: "g".to_string(),
-            candidates: ["g r".to_string(), "g t".to_string()].into(),
+            next_keys: ["r".to_string(), "t".to_string()].into(),
             phase: SeqPhase::Advanced,
         };
         let json = serde_json::to_string(&msg).unwrap();
         assert_eq!(
             json,
-            r#"{"SeqState":{"prefix":"g","candidates":["g r","g t"],"phase":"Advanced"}}"#
+            r#"{"SeqState":{"prefix":"g","next_keys":["r","t"],"phase":"Advanced"}}"#
         );
         match serde_json::from_str(&json).unwrap() {
             ServerMessage::SeqState {
+                sequence_id,
                 prefix,
-                candidates,
+                next_keys,
                 phase,
             } => {
+                assert_eq!(sequence_id, 0);
                 assert_eq!(prefix, "g");
-                assert_eq!(&*candidates, ["g r", "g t"]);
+                assert_eq!(&*next_keys, ["r", "t"]);
                 assert_eq!(phase, SeqPhase::Advanced);
             }
             _ => panic!("Expected SeqState"),

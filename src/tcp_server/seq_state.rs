@@ -6,6 +6,7 @@ use kanata_parser::cfg::KeySeqsToFKeys;
 use kanata_parser::keys::OsCode;
 use kanata_parser::sequences::{KEY_OVERLAP_MARKER, MASK_KEYCODES, mod_mask_for_keycode};
 use kanata_tcp_protocol::{SeqPhase, ServerMessage};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 
 /// Borrow the matcher's buffers until we know that a client wants this event.
@@ -17,30 +18,84 @@ pub(crate) enum SeqEvent<'a> {
     TimedOut(&'a [u16]),
 }
 
+// Sequence notifications share the asynchronous queue with other events.
+// A subscription starts at the next leader, even if an old start is queued.
+#[derive(Default)]
+pub(crate) struct Clients {
+    latest: AtomicU64,
+    invalidated: AtomicU64,
+}
+
+pub(super) struct Subscription {
+    clients: Arc<Clients>,
+    after: u64,
+}
+
+impl Clients {
+    // Called with the connection registry locked, so dispatch cannot miss
+    // a start between taking this snapshot and installing the subscription.
+    pub(super) fn join(self: Arc<Self>) -> Subscription {
+        Subscription {
+            after: self.latest.load(Ordering::Relaxed),
+            clients: self,
+        }
+    }
+}
+
+impl Subscription {
+    pub(super) fn accepts(&self, id: u64) -> bool {
+        id > self.after && id > self.clients.invalidated.load(Ordering::Relaxed)
+    }
+}
+
+// Count both the stored prefix elements and the displayed keys. A large
+// configuration can outgrow this budget without losing any choices.
+const CACHE_BUDGET: usize = 256;
+
 #[derive(Default)]
 pub(crate) struct SeqNotifications {
     // Only subscribed connections own strong references. Replacement, EOF,
     // and failed broadcasts all drop the old connection's interest.
-    clients: Weak<()>,
+    clients: Weak<Clients>,
+    sequence_id: u64,
     tracking: bool,
-    // Derived from defseq only, shared with the bounded notification queue.
-    candidates: HashMap<Vec<u16>, Arc<[String]>>,
+    // All distinct encoded elements, before expanding overlapping chords.
+    keys: Box<[u16]>,
+    hints: HashMap<Vec<u16>, Arc<[String]>>,
+    cached_elements: usize,
 }
 
 impl SeqNotifications {
-    pub(crate) fn subscribe(&mut self) -> Arc<()> {
+    pub(crate) fn new(keys: Box<[u16]>) -> Self {
+        Self {
+            keys,
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn subscribe(&mut self) -> Arc<Clients> {
         self.clients.upgrade().unwrap_or_else(|| {
             // A new group must not inherit an earlier partial sequence.
             self.tracking = false;
-            let clients = Arc::new(());
+            let clients = Arc::new(Clients {
+                latest: AtomicU64::new(self.sequence_id),
+                ..Default::default()
+            });
             self.clients = Arc::downgrade(&clients);
             clients
         })
     }
 
-    pub(crate) fn reload(&mut self) {
+    pub(crate) fn reload(&mut self, keys: Box<[u16]>) {
         self.tracking = false;
-        self.candidates = HashMap::default();
+        if let Some(clients) = self.clients.upgrade() {
+            clients
+                .invalidated
+                .store(self.sequence_id, Ordering::Relaxed);
+        }
+        self.keys = keys;
+        self.hints = HashMap::default();
+        self.cached_elements = 0;
     }
 
     pub(crate) fn send(
@@ -51,47 +106,37 @@ impl SeqNotifications {
         event: SeqEvent<'_>,
     ) {
         use SeqEvent::*;
-        let Some(tx) = tx
-            .as_ref()
-            .filter(|_| allowed && self.clients.strong_count() != 0)
+        let Some((tx, clients)) = tx.as_ref().filter(|_| allowed).zip(self.clients.upgrade())
         else {
             self.tracking = false;
             return;
         };
-        let (phase, prefix, candidates) = match event {
-            Started => (SeqPhase::Started, &[][..], self.candidates(sequences, &[])),
-            _ if !self.tracking => return,
-            Advanced(keys, overlap) => {
-                if keys.last().is_some_and(|&key| is_chord_opener(key)) {
-                    return;
-                }
-                // An overlap-only match appends a tentative end marker to the
-                // standard path. The open path includes all its continuations.
-                let names = if keys.last() == Some(&KEY_OVERLAP_MARKER) {
-                    self.candidates(sequences, overlap)
-                } else if keys == overlap {
-                    self.candidates(sequences, keys)
-                } else {
-                    // Both paths can still match. Keep a single sorted list.
-                    let standard = self.candidates(sequences, keys);
-                    let other = self.candidates(sequences, overlap);
-                    let mut both = standard.to_vec();
-                    both.extend_from_slice(&other);
-                    both.sort_unstable();
-                    both.dedup();
-                    both.into()
-                };
-                (SeqPhase::Advanced, keys, names)
+        let (phase, prefix, next_keys) = match event {
+            Started => {
+                self.sequence_id += 1;
+                clients.latest.store(self.sequence_id, Ordering::Relaxed);
+                (
+                    SeqPhase::Started,
+                    &[][..],
+                    self.next_keys(sequences, &[], &[]),
+                )
             }
+            _ if !self.tracking => return,
+            Advanced(keys, overlap) => (
+                SeqPhase::Advanced,
+                keys,
+                self.next_keys(sequences, keys, overlap),
+            ),
             Completed(keys) => (SeqPhase::Completed, keys, Arc::default()),
             Cancelled(keys) => (SeqPhase::Cancelled, keys, Arc::default()),
             TimedOut(keys) => (SeqPhase::TimedOut, keys, Arc::default()),
         };
         self.tracking = matches!(phase, SeqPhase::Started | SeqPhase::Advanced);
         if let Err(error) = tx.try_send(ServerMessage::SeqState {
+            sequence_id: self.sequence_id,
             phase,
             prefix: render_sequence(prefix),
-            candidates,
+            next_keys,
         }) {
             // Never follow a dropped start with an orphaned tail.
             if phase == SeqPhase::Started {
@@ -101,21 +146,59 @@ impl SeqNotifications {
         }
     }
 
-    fn candidates(&mut self, sequences: &KeySeqsToFKeys, prefix: &[u16]) -> Arc<[String]> {
-        if let Some(cached) = self.candidates.get(prefix) {
-            return Arc::clone(cached);
+    fn next_keys(
+        &mut self,
+        sequences: &KeySeqsToFKeys,
+        keys: &[u16],
+        overlap: &[u16],
+    ) -> Arc<[String]> {
+        // An overlap-only match can leave a tentative end marker on the
+        // standard path. The open path already includes that branch.
+        let single = keys == overlap || keys.strip_suffix(&[KEY_OVERLAP_MARKER]) == Some(overlap);
+        if single && let Some(hit) = self.hints.get(overlap) {
+            return Arc::clone(hit);
         }
-        let mut names: Vec<_> = sequences
-            .keys_with_prefix(prefix)
-            .map(|keys| render_sequence(&keys))
-            .collect();
+        let mut names = Vec::new();
+        let mut path = Vec::with_capacity(overlap.len() + 1);
+        path.extend_from_slice(overlap);
+        self.collect_next(sequences, &mut path, &mut names);
+        if !single {
+            path.clear();
+            path.extend_from_slice(keys);
+            self.collect_next(sequences, &mut path, &mut names);
+        }
         names.sort_unstable();
         names.dedup();
         let names: Arc<[String]> = names.into();
-        if !names.is_empty() {
-            self.candidates.insert(prefix.to_vec(), Arc::clone(&names));
+        // Never cache a union under just one of its two prefixes.
+        let cost = overlap.len() + names.len();
+        if single && !names.is_empty() && self.cached_elements + cost <= CACHE_BUDGET {
+            self.hints.insert(overlap.to_vec(), Arc::clone(&names));
+            self.cached_elements += cost;
         }
         names
+    }
+
+    // PatriciaMap supports prefix probes but has no immediate-child iterator.
+    // Probe just the configured elements and stop at the first visible key.
+    // Only a chord opener or an overlap end marker can be transparent.
+    fn collect_next(
+        &self,
+        sequences: &KeySeqsToFKeys,
+        path: &mut Vec<u16>,
+        names: &mut Vec<String>,
+    ) {
+        for &key in &self.keys {
+            path.push(key);
+            if sequences.descendant_exists(&*path) {
+                if key == KEY_OVERLAP_MARKER || is_chord_opener(key) {
+                    self.collect_next(sequences, path, names);
+                } else {
+                    names.push(render_sequence(&[key]));
+                }
+            }
+            path.pop();
+        }
     }
 }
 
@@ -168,36 +251,87 @@ mod tests {
     use std::sync::mpsc::sync_channel;
 
     #[test]
-    fn cache_is_lazy_and_reload_discards_the_old_mapping() {
-        let mut notifications = SeqNotifications::default();
+    fn permission_sender_and_subscription_are_all_required() {
+        let keys = [u16::from(OsCode::KEY_G)];
         let mut sequences = KeySeqsToFKeys::new();
-        sequences.insert([u16::from(OsCode::KEY_G)], (0, 0));
+        sequences.insert(keys, (0, 0));
+        let mut notifications = SeqNotifications::new(Box::new(keys));
         let (sender, rx) = sync_channel(4);
         let tx = Some(sender);
         notifications.send(&tx, true, &sequences, SeqEvent::Started);
         let _client = notifications.subscribe();
         notifications.send(&None, true, &sequences, SeqEvent::Started);
         notifications.send(&tx, false, &sequences, SeqEvent::Started);
-        assert!(notifications.candidates.is_empty());
         assert!(rx.try_recv().is_err());
-
-        let read = || match rx.try_recv().unwrap() {
-            ServerMessage::SeqState { candidates, .. } => candidates,
-            _ => panic!("unexpected message"),
+        assert!(notifications.hints.is_empty());
+        notifications.send(&tx, true, &sequences, SeqEvent::Started);
+        let ServerMessage::SeqState { next_keys, .. } = rx.try_recv().unwrap() else {
+            panic!("expected a sequence notification")
         };
-        notifications.send(&tx, true, &sequences, SeqEvent::Started);
-        let first = read();
-        assert_eq!(&*first, ["g"]);
-        notifications.send(&tx, true, &sequences, SeqEvent::Started);
-        assert!(Arc::ptr_eq(&first, &read()));
+        assert_eq!(&*next_keys, ["g"]);
+        assert!(Arc::ptr_eq(
+            &next_keys,
+            &notifications.next_keys(&sequences, &[], &[])
+        ));
 
-        notifications.reload();
-        sequences = KeySeqsToFKeys::new();
-        sequences.insert([u16::from(OsCode::KEY_A)], (0, 0));
+        notifications.reload(Box::default());
+        assert!(notifications.hints.is_empty());
+        assert_eq!(notifications.cached_elements, 0);
         notifications.send(&tx, true, &sequences, SeqEvent::TimedOut(&[]));
         assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn queued_updates_cannot_cross_subscription_or_reload_boundaries() {
+        let mut notifications = SeqNotifications::default();
+        let sequences = KeySeqsToFKeys::new();
+        let (sender, rx) = sync_channel(8);
+        let tx = Some(sender);
+        let read_id = || {
+            let ServerMessage::SeqState { sequence_id, .. } = rx.try_recv().unwrap() else {
+                panic!("expected sequence progress")
+            };
+            sequence_id
+        };
+        let first = notifications.subscribe().join();
         notifications.send(&tx, true, &sequences, SeqEvent::Started);
-        assert_eq!(&*read(), ["a"]);
+        let late = notifications.subscribe().join();
+        notifications.send(&tx, true, &sequences, SeqEvent::Completed(&[]));
+        let old = read_id();
+        assert_eq!(old, read_id());
+        assert!(first.accepts(old));
+        assert!(!late.accepts(old));
+        drop((first, late));
+
+        let fresh = notifications.subscribe().join();
+        assert!(!fresh.accepts(old));
+        notifications.send(&tx, true, &sequences, SeqEvent::Started);
+        let current = read_id();
+        assert!(fresh.accepts(current));
+        notifications.reload(Box::default());
+        assert!(!fresh.accepts(current));
+        notifications.send(&tx, true, &sequences, SeqEvent::Started);
+        assert!(fresh.accepts(read_id()));
+    }
+
+    #[test]
+    fn cache_limit_never_truncates_next_keys() {
+        let mut trie = KeySeqsToFKeys::new();
+        let g = u16::from(OsCode::KEY_G);
+        let r = u16::from(OsCode::KEY_R);
+        let mut notifications = SeqNotifications::new(Box::new([g, r]));
+        for n in 1..=33 {
+            trie.insert([vec![g; n], vec![r]].concat(), (0, 0));
+        }
+        for n in 1..=32 {
+            let prefix = vec![g; n];
+            assert_eq!(
+                &*notifications.next_keys(&trie, &prefix, &prefix),
+                ["g", "r"]
+            );
+        }
+        assert!(notifications.cached_elements <= CACHE_BUDGET);
+        assert!(notifications.hints.len() < 32);
     }
 
     #[test]
@@ -217,6 +351,7 @@ mod tests {
         ));
         notifications.send(&tx, true, &sequences, SeqEvent::Cancelled(&[]));
         assert!(rx.try_recv().is_err());
+        assert!(notifications.hints.is_empty());
         notifications.send(&tx, true, &sequences, SeqEvent::Started);
         assert!(matches!(
             rx.try_recv(),
@@ -250,9 +385,10 @@ mod tests {
         let count = || k.lock().seq_notifications.clients.strong_count();
         let enabled = || {
             clients.lock()[&addr].is_subscribed_to(&ServerMessage::SeqState {
+                sequence_id: 1,
                 prefix: String::new(),
                 phase: SeqPhase::Started,
-                candidates: Arc::default(),
+                next_keys: Arc::default(),
             })
         };
         let replace =

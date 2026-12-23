@@ -5235,7 +5235,7 @@ Monitoring permission in System Settings > Privacy & Security.
 
 With TCP enabled,
 clients can subscribe to events that contain your key outputs.
-This includes sequence keys hidden from applications and the list of configured sequences.
+This includes sequence keys hidden from applications and hints about which keys can follow the current match.
 To ensure that users understand what they are opting into,
 this is disabled by default.
 Sending key events over TCP can be enabled
@@ -6166,13 +6166,16 @@ These are sent automatically when events occur:
 | `{"TapActivated":{"key":"a"}}`
 | Sent when a tap-hold key triggers its tap action. The `key` field is the physical key name.
 
-| `{"SeqState":{"prefix":"g","candidates":["g r","g t"],"phase":"Advanced"}}`
+| `{"SeqState":{"prefix":"g","next_keys":["r","t"],"phase":"Advanced"}}`
 | Sent when leader sequence mode (<<sequences,`sldr`>>) starts, advances or ends.
 `prefix` is Kanata's current match, with keys separated by spaces and modifiers written as `S-`, `C-`, `A-`, `AG-` and `M-`.
 Backtracking can shorten the prefix or clear it on an invalid key.
-`candidates` lists matching `defseq` sequences in the same notation, including possible orderings of overlapping keys.
+`next_keys` lists the distinct next key labels in sorted order.
+For example, with `(g r e b)`, `(g r s)` and `(g t)`, typing `g` offers `r` and `t`.
+Typing `r` then offers `e` and `s`.
+These are display hints. Distinct bindings can share a label.
 `phase` is `Started`, `Advanced`, `Completed`, `Cancelled` or `TimedOut`.
-The last three have no candidates.
+The last three have an empty `next_keys` list.
 |===
 
 By default, a client receives `LayerChange`, `ConfigFileReload` and `MessagePush`.
@@ -6183,11 +6186,14 @@ Valid options are `LayerChange`, `ConfigFileReload`, `MessagePush`, `HoldActivat
 `HoldActivated`, `TapActivated` and `SeqState` require <<danger-tcp-allow-keylogging>>.
 
 For example, send `{"Subscribe":["SeqState","ConfigFileReload"]}` to follow sequences.
-`Started` has an empty prefix and lists all configured sequences.
+`Started` has an empty prefix and lists the possible first keys.
 A new leader can restart the sequence.
-Releasing overlapping keys may update the candidates without changing the prefix.
+Treat each update as a replacement. Holding a modifier or releasing overlapping keys can change the list without changing the displayed prefix.
+A modifier chord such as `S-(a b)` offers `S-a` and then `S-b`.
+With `O-(a b) c`, either `a` or `b` can come first. The list can include a key that follows the end of an overlapping group.
 Clear any displayed suggestions on completion, cancellation, timeout, reload or disconnection.
-Subscribing does not replay past key presses.
+Delivery is best effort. Give the overlay a local timeout in case it misses the final event.
+A new subscription begins with the next leader. It receives no progress from an earlier sequence.
 Run `kanata msg -p 7070 event-stream --seq-state` to see the events from the command line.
 
 ===== Query Responses
@@ -6530,7 +6536,7 @@ precisely, the action triggered is:
 
 With <<danger-tcp-allow-keylogging>> enabled,
 TCP clients can subscribe to `SeqState` messages to follow the progress of a sequence,
-for example to show the available continuations in an overlay.
+for example to show the next possible keys in an overlay.
 This helps most with `hidden-suppressed` <<sequence-input-mode,input mode>>,
 where the typed keys are otherwise not visible anywhere.
 

@@ -136,6 +136,9 @@ impl Default for CfgOptionsGui {
 #[derive(Debug, Default, Clone)]
 pub struct CfgTcpOptions {
     pub danger_tcp_allow_keylogging: bool,
+    /// Distinct encoded defseq elements, collected only with keylogging permission.
+    #[cfg(feature = "seq_next_keys")]
+    pub sequence_keys: Box<[u16]>,
 }
 
 #[derive(Debug)]

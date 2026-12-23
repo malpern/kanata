@@ -16,8 +16,9 @@ use crate::{Kanata, TcpServer};
 
 fn seq_state() -> ServerMessage {
     ServerMessage::SeqState {
+        sequence_id: 1,
         prefix: "g".into(),
-        candidates: ["g r".into()].into(),
+        next_keys: ["r".into()].into(),
         phase: SeqPhase::Advanced,
     }
 }
