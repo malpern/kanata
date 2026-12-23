@@ -84,6 +84,8 @@ fn collect_platform_events(
 ))]
 use std::sync::mpsc::Sender as ASender;
 
+#[cfg(feature = "tcp_server")]
+use kanata_keyberon::action::HoldTapReason;
 use kanata_keyberon::action::ReleasableState;
 use kanata_keyberon::key_code::*;
 use kanata_keyberon::layout::{CustomEvent, Event, Layout, State};
@@ -481,6 +483,28 @@ pub fn is_mapped_input(code: OsCode) -> bool {
 }
 
 const LINUX_PERMISSIONS_ERROR: &str = "Failed to open the output uinput device. Make sure you added the user executing kanata to the 'uinput' group and that the 'uinput' group is configured correctly.\nSee for more detail: https://github.com/jtroo/kanata/blob/main/docs/setup-linux.md";
+
+#[cfg(feature = "tcp_server")]
+fn tap_hold_reason(reason: HoldTapReason) -> String {
+    use HoldTapReason::*;
+    match reason {
+        ReleaseBeforeTimeout => "release-before-timeout",
+        ReleaseAfterTimeout => "release-after-timeout",
+        Timeout => "timeout",
+        OtherKeyPress => "other-key-press",
+        PermissiveHold => "permissive-hold",
+        ReleaseOrder => "release-order",
+        PriorIdle => "prior-idle",
+        CustomTapKeys => "custom-tap-keys",
+        CustomHold => "custom-hold",
+        CustomReleaseTrigger => "custom-release-trigger",
+        OppositeHand => "opposite-hand",
+        SameHandRoll => "same-hand-roll",
+        NeutralKey => "neutral-key",
+        UnknownHand => "unknown-hand",
+    }
+    .to_owned()
+}
 
 impl Kanata {
     pub fn new(args: &ValidatedArgs) -> Result<Self> {
@@ -1728,14 +1752,10 @@ impl Kanata {
                 && let Some(tx) = _tx
             {
                 let key = key_name(hold_info.coord.1);
-                let reason_str = hold_info.reason.as_str();
-                log::warn!(
-                    "HoldActivated: key={key} reason={reason_str} coord={:?}",
-                    hold_info.coord
-                );
+                log::warn!("HoldActivated: key={key} coord={:?}", hold_info.coord);
                 match tx.try_send(ServerMessage::HoldActivated {
                     key,
-                    reason: Some(reason_str.to_string()),
+                    reason: hold_info.decision_reason.map(tap_hold_reason),
                 }) {
                     Ok(_) => {}
                     Err(error) => {
@@ -1748,14 +1768,10 @@ impl Kanata {
                 && let Some(tx) = _tx
             {
                 let key = key_name(tap_info.coord.1);
-                let reason_str = tap_info.reason.as_str();
-                log::warn!(
-                    "TapActivated: key={key} reason={reason_str} coord={:?}",
-                    tap_info.coord
-                );
+                log::warn!("TapActivated: key={key} coord={:?}", tap_info.coord);
                 match tx.try_send(ServerMessage::TapActivated {
                     key,
-                    reason: Some(reason_str.to_string()),
+                    reason: tap_info.decision_reason.map(tap_hold_reason),
                 }) {
                     Ok(_) => {}
                     Err(error) => {
@@ -3710,6 +3726,12 @@ fn update_kbd_out(_cfg: &CfgOptions, _kbd_out: &KbdOut) -> Result<()> {
         _kbd_out.update_unicode_termination(_cfg.linux_opts.linux_unicode_termination);
         _kbd_out.update_unicode_u_code(_cfg.linux_opts.linux_unicode_u_code);
     }
+    #[cfg(all(
+        target_os = "macos",
+        not(feature = "simulated_output"),
+        not(feature = "passthru_ahk")
+    ))]
+    _kbd_out.update_mouse_wheel_hid(_cfg.macos_opts.macos_mouse_wheel_hid);
     Ok(())
 }
 

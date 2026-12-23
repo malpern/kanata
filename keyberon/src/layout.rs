@@ -27,9 +27,9 @@ use contextual_execution::*;
 
 use std::{collections::VecDeque, num::NonZeroU16};
 
+use crate::action::*;
 use crate::chord::*;
 use crate::key_code::KeyCode;
-use crate::{action::*, multikey_buffer::MultiKeyBuffer};
 use arraydeque::ArrayDeque;
 use heapless::Vec;
 
@@ -80,6 +80,8 @@ pub const REAL_KEY_ROW: u8 = 0;
 
 const HISTORICAL_EVENT_LEN: usize = 8;
 const EXTRA_WAITING_LEN: usize = 8;
+// All one-shot keys, plus some more for the keys of the action itself.
+const RPT_MULTIKEY_BUFCAP: usize = ONE_SHOT_MAX_ACTIVE + 4;
 #[test]
 fn extra_waiting_size_constraint() {
     assert!(EXTRA_WAITING_LEN < i8::MAX as usize);
@@ -128,7 +130,9 @@ where
     /// History of device IDs that sent events, most-recent-first.
     /// Used by `(device-history N recency)` switch conditions.
     pub device_history: ArrayDeque<Option<std::num::NonZeroU8>, 8, arraydeque::behavior::Wrapping>,
-    rpt_multikey_key_buffer: MultiKeyBuffer<'a, T>,
+    /// Keys to repeat when `rpt_action` is `None`: the output of a key press
+    /// together with the one-shot keys that were active for it.
+    rpt_multikey_key_buffer: Vec<KeyCode, RPT_MULTIKEY_BUFCAP>,
     trans_resolution_behavior_v2: bool,
     delegate_to_first_layer: bool,
     contextual_execution: ContextualExecution,
@@ -140,7 +144,7 @@ where
 }
 
 pub use crate::chord_tap_dance_tracker::{ChordResolvedInfo, TapDanceResolvedInfo};
-pub use crate::tap_hold_tracker::{HoldActivatedInfo, TapActivatedInfo, TapHoldReason};
+pub use crate::tap_hold_tracker::{HoldActivatedInfo, TapActivatedInfo};
 
 struct ActionDesc<'b, 'a, T: core::fmt::Debug>(&'b Action<'a, T>);
 
@@ -198,11 +202,8 @@ where
     }
 
     fn tick_hist(&mut self) {
-        let ticks = self.ticks_since_occurrences.as_uninit_slice_mut();
-        for tick_count in ticks {
-            unsafe {
-                *tick_count.assume_init_mut() = tick_count.assume_init().saturating_add(1);
-            }
+        for tick_count in self.ticks_since_occurrences.iter_mut() {
+            *tick_count = tick_count.saturating_add(1);
         }
     }
 
@@ -561,10 +562,8 @@ pub struct WaitingState<'a, T: 'a + std::fmt::Debug> {
     config: WaitingConfig<'a, T>,
     layer_stack: LayerStack,
     prev_queue_len: QueueLen,
-    /// Why this tap-hold resolved the way it did. Set by `handle_hold_tap`
-    /// when the decision is made, read by `waiting_into_*` for tracing.
-    /// `None` means the reason has not yet been determined.
-    reason: Option<TapHoldReason>,
+    #[cfg(feature = "tap_hold_tracker")]
+    decision_reason: Option<HoldTapReason>,
 }
 
 /// Actions that can be triggered for a key configured for HoldTap.
@@ -625,6 +624,18 @@ impl<'a, T: std::fmt::Debug> WaitingState<'a, T> {
         ret.map(|v| (v, pq))
     }
 
+    fn resolve_tap_hold(
+        &mut self,
+        action: WaitingAction,
+        _decision_reason: HoldTapReason,
+    ) -> Option<WaitingAction> {
+        #[cfg(feature = "tap_hold_tracker")]
+        {
+            self.decision_reason = Some(_decision_reason);
+        }
+        Some(action)
+    }
+
     fn handle_hold_tap(&mut self, cfg: HoldTapConfig, queued: &Queue) -> Option<WaitingAction> {
         if queued.len() as u8 == self.prev_queue_len && self.timeout > 0 {
             // Fast path: nothing has changed since last tick and we haven't timed out yet.
@@ -650,8 +661,8 @@ impl<'a, T: std::fmt::Debug> WaitingState<'a, T> {
                         continue;
                     }
                     if s.event.is_press() {
-                        self.reason = Some(TapHoldReason::OtherKeyPress);
-                        return Some(WaitingAction::Hold);
+                        return self
+                            .resolve_tap_hold(WaitingAction::Hold, HoldTapReason::OtherKeyPress);
                     }
                 }
             }
@@ -680,7 +691,10 @@ impl<'a, T: std::fmt::Debug> WaitingState<'a, T> {
                         }
                         let target = Event::Release(i, j);
                         if queued.clone().any(|q| q.event == target) {
-                            return Some(WaitingAction::Hold);
+                            return self.resolve_tap_hold(
+                                WaitingAction::Hold,
+                                HoldTapReason::ReleaseOrder,
+                            );
                         }
                     }
                 }
@@ -698,24 +712,25 @@ impl<'a, T: std::fmt::Debug> WaitingState<'a, T> {
                     if q.event.is_press() {
                         let target = Event::Release(i, j);
                         if queued.clone().any(|q| q.event == target) {
-                            self.reason = Some(TapHoldReason::PermissiveHold);
-                            return Some(WaitingAction::Hold);
+                            return self.resolve_tap_hold(
+                                WaitingAction::Hold,
+                                HoldTapReason::PermissiveHold,
+                            );
                         }
                     }
                 }
             }
             HoldTapConfig::Custom(func) => {
-                let (waiting_action, local_skip, reason) =
-                    (func)(QueuedIter(queued.iter()), self.coord);
-                if let Some(action) = waiting_action {
-                    // Use the closure's reason if provided, otherwise infer from action.
-                    self.reason = Some(reason.unwrap_or(match action {
-                        WaitingAction::Tap => TapHoldReason::CustomTap,
-                        WaitingAction::Hold => TapHoldReason::CustomHold,
-                        WaitingAction::NoOp => TapHoldReason::CustomNoOp,
-                        WaitingAction::Timeout => TapHoldReason::Timeout,
-                    }));
-                    return Some(action);
+                let (waiting_action, local_skip) = (func)(QueuedIter(queued.iter()), self.coord);
+                if waiting_action.is_some() {
+                    return waiting_action;
+                }
+                skip_timeout = local_skip;
+            }
+            HoldTapConfig::CustomWithReason(func) => {
+                let (decision, local_skip) = func(QueuedIter(queued.iter()), self.coord);
+                if let Some((action, decision_reason)) = decision {
+                    return self.resolve_tap_hold(action, decision_reason);
                 }
                 skip_timeout = local_skip;
             }
@@ -728,15 +743,12 @@ impl<'a, T: std::fmt::Debug> WaitingState<'a, T> {
             .find(|s| self.is_corresponding_release(&s.event))
         {
             if self.timeout >= self.delay.saturating_sub(since_release) {
-                self.reason = Some(TapHoldReason::ReleaseBeforeTimeout);
-                Some(WaitingAction::Tap)
+                self.resolve_tap_hold(WaitingAction::Tap, HoldTapReason::ReleaseBeforeTimeout)
             } else {
-                self.reason = Some(TapHoldReason::ReleaseAfterTimeout);
-                Some(WaitingAction::Timeout)
+                self.resolve_tap_hold(WaitingAction::Timeout, HoldTapReason::ReleaseAfterTimeout)
             }
         } else if self.timeout == 0 && (!skip_timeout) {
-            self.reason = Some(TapHoldReason::Timeout);
-            Some(WaitingAction::Timeout)
+            self.resolve_tap_hold(WaitingAction::Timeout, HoldTapReason::Timeout)
         } else {
             None
         }
@@ -1423,7 +1435,7 @@ impl<'a, const C: usize, const R: usize, T: 'a + Copy + std::fmt::Debug> Layout<
             historical_keys: History::new(),
             historical_inputs: History::new(),
             historical_inputs_sans_holds_or_timeouts: History::new(),
-            rpt_multikey_key_buffer: unsafe { MultiKeyBuffer::new() },
+            rpt_multikey_key_buffer: Vec::new(),
             quick_tap_hold_timeout: false,
             tap_hold_require_prior_idle: 0,
             trans_resolution_behavior_v2: true,
@@ -1490,9 +1502,9 @@ impl<'a, const C: usize, const R: usize, T: 'a + Copy + std::fmt::Debug> Layout<
                 WaitingConfig::TapDance(_) => 0,
             };
             let layer_stack = w.layer_stack.clone();
-            let reason = w.reason.unwrap_or(TapHoldReason::Timeout);
+            #[cfg(feature = "tap_hold_tracker")]
             self.tap_hold_tracker
-                .set_hold_activated(coord, &w.config, reason);
+                .set_hold_activated(coord, &w.config, w.decision_reason);
             if idx < 0 {
                 self.waiting = None;
             } else {
@@ -1532,13 +1544,9 @@ impl<'a, const C: usize, const R: usize, T: 'a + Copy + std::fmt::Debug> Layout<
                 WaitingConfig::TapDance(_) => 0,
             };
             let layer_stack = w.layer_stack.clone();
-            debug_assert!(
-                w.reason.is_some() || !matches!(w.config, WaitingConfig::HoldTap(..)),
-                "HoldTap tap path should always set reason"
-            );
-            let reason = w.reason.unwrap_or(TapHoldReason::CustomTap);
+            #[cfg(feature = "tap_hold_tracker")]
             self.tap_hold_tracker
-                .set_tap_activated(coord, &w.config, reason);
+                .set_tap_activated(coord, &w.config, w.decision_reason);
             match &w.config {
                 WaitingConfig::Chord(_) => {
                     let mut keys = crate::chord_tap_dance_tracker::ChordKeyArray::new();
@@ -1656,9 +1664,9 @@ impl<'a, const C: usize, const R: usize, T: 'a + Copy + std::fmt::Debug> Layout<
                 WaitingConfig::TapDance(_) => 0,
             };
             let layer_stack = w.layer_stack.clone();
-            let reason = w.reason.unwrap_or(TapHoldReason::Timeout);
+            #[cfg(feature = "tap_hold_tracker")]
             self.tap_hold_tracker
-                .set_hold_activated(coord, &w.config, reason);
+                .set_hold_activated(coord, &w.config, w.decision_reason);
             if idx < 0 {
                 self.waiting = None;
             } else {
@@ -2213,6 +2221,10 @@ impl<'a, const C: usize, const R: usize, T: 'a + Copy + std::fmt::Debug> Layout<
                         &mut std::iter::empty(),
                         custom_activation_count,
                     );
+                } else if !self.rpt_multikey_key_buffer.is_empty() {
+                    // Copy the keys, because the buffer is rebuilt if a one-shot is active.
+                    let keys = self.rpt_multikey_key_buffer.clone();
+                    self.press_multiple_key_codes(&keys, coord, is_oneshot);
                 }
             }
             HoldTap(HoldTapAction {
@@ -2256,10 +2268,11 @@ impl<'a, const C: usize, const R: usize, T: 'a + Copy + std::fmt::Debug> Layout<
                         })
                         .is_some_and(|prior| prior.ticks_since_occurrence <= idle_threshold);
                     if prior_idle_tap {
+                        #[cfg(feature = "tap_hold_tracker")]
                         self.tap_hold_tracker.set_tap_activated(
                             coord,
                             &WaitingConfig::<T>::HoldTap(*config),
-                            TapHoldReason::PriorIdle,
+                            Some(HoldTapReason::PriorIdle),
                         );
                         let custom = self.do_action(
                             tap,
@@ -2295,7 +2308,8 @@ impl<'a, const C: usize, const R: usize, T: 'a + Copy + std::fmt::Debug> Layout<
                         config: WaitingConfig::HoldTap(*config),
                         layer_stack: layer_stack.collect(),
                         prev_queue_len: QueueLen::MAX,
-                        reason: None, // Set by handle_hold_tap when the decision is made
+                        #[cfg(feature = "tap_hold_tracker")]
+                        decision_reason: None,
                     };
                     if self.waiting.is_some() {
                         self.extra_waiting.push_back(waiting);
@@ -2381,7 +2395,8 @@ impl<'a, const C: usize, const R: usize, T: 'a + Copy + std::fmt::Debug> Layout<
                             }),
                             layer_stack: layer_stack.collect(),
                             prev_queue_len: QueueLen::MAX,
-                            reason: None, // Set by handle_hold_tap when the decision is made
+                            #[cfg(feature = "tap_hold_tracker")]
+                            decision_reason: None,
                         });
                     }
                     TapDanceConfig::Eager => {
@@ -2432,9 +2447,8 @@ impl<'a, const C: usize, const R: usize, T: 'a + Copy + std::fmt::Debug> Layout<
                     config: WaitingConfig::Chord(chords),
                     layer_stack: layer_stack.collect(),
                     prev_queue_len: QueueLen::MAX,
-                    // Reason is only meaningful for HoldTap configs; Chord resolution
-                    // is guarded by matches!(config, WaitingConfig::HoldTap(..)) in the tracker.
-                    reason: None,
+                    #[cfg(feature = "tap_hold_tracker")]
+                    decision_reason: None,
                 });
             }
             &KeyCode(keycode) => {
@@ -2466,88 +2480,20 @@ impl<'a, const C: usize, const R: usize, T: 'a + Copy + std::fmt::Debug> Layout<
                     self.rpt_action = Some(action);
                 } else {
                     self.rpt_action = None;
-                    unsafe {
-                        self.rpt_multikey_key_buffer.clear();
-                        for kc in self
-                            .states
-                            .iter()
-                            .filter_map(|kc| State::keycode_in_coords(kc, &oneshot_coords))
-                        {
-                            self.rpt_multikey_key_buffer.push(kc);
-                        }
-                        self.rpt_multikey_key_buffer.push(keycode);
-                        self.rpt_action = Some(self.rpt_multikey_key_buffer.get_ref());
+                    self.rpt_multikey_key_buffer.clear();
+                    for kc in self
+                        .states
+                        .iter()
+                        .filter_map(|kc| State::keycode_in_coords(kc, &oneshot_coords))
+                    {
+                        let _ = self.rpt_multikey_key_buffer.push(kc);
                     }
+                    let _ = self.rpt_multikey_key_buffer.push(keycode);
                 }
             }
             &MultipleKeyCodes(v) => {
-                self.last_press_tracker.update_coord(coord);
-                for &keycode in *v {
-                    // BUG:
-                    // In the original implementation, activating an action sequence such as b ->
-                    // S-b will not type a separate instance of "B" because b is already held and
-                    // wont be re-sent by the outer processing loop.
-                    //
-                    // FIX:
-                    // If `keycode` is not a mod, suppress it for a cycle if it exists in the
-                    // status. This is not expected to have any negative perceptible effects.
-                    if !keycode.is_mod() && self.keycodes().any(|kc| kc == keycode) {
-                        let _ = self.keys_to_suppress_for_one_cycle.push(keycode);
-                    }
-                    self.contextual_execution
-                        .push_historical_key(&mut self.historical_keys, keycode);
-                    let _ = self.states.push(NormalKey {
-                        coord,
-                        keycode,
-                        // In Kanata, this action is only ever used with output chords. Output
-                        // chords within a one-shot are ignored because someone might do something
-                        // like (one-shot C-S-lalt to get 3 modifiers. These are probably intended
-                        // to remain held. However, other output chords are usually used to type
-                        // symbols or accented characters, e.g. S-1 or RA-a. Clearing chord keys on
-                        // the next action allows a subsequent typed key to not have modifiers
-                        // alongside it. But if the symbol or accented character is held down, key
-                        // repeat works just fine.
-                        flags: NormalKeyFlags(if is_oneshot {
-                            NORMAL_KEY_FLAG_IS_ONESHOT
-                        } else {
-                            NORMAL_KEY_FLAG_CLEAR_ON_NEXT_ACTION
-                        }),
-                    });
-                }
-
-                let mut oneshot_coords = ArrayDeque::new();
-                if !is_oneshot {
-                    oneshot_coords = self
-                        .oneshot
-                        .handle_press(OneShotHandlePressKey::Other(coord));
-                } else {
-                    for &keycode in *v {
-                        self.oneshot
-                            .add_state_to_retain(OneShotRetainableState::KeyCode {
-                                coord,
-                                kc: keycode,
-                            });
-                    }
-                }
-                if oneshot_coords.is_empty() {
-                    self.rpt_action = Some(action);
-                } else {
-                    self.rpt_action = None;
-                    unsafe {
-                        self.rpt_multikey_key_buffer.clear();
-                        for kc in self
-                            .states
-                            .iter()
-                            .filter_map(|s| s.keycode_in_coords(&oneshot_coords))
-                        {
-                            self.rpt_multikey_key_buffer.push(kc);
-                        }
-                        for &keycode in *v {
-                            self.rpt_multikey_key_buffer.push(keycode);
-                        }
-                        self.rpt_action = Some(self.rpt_multikey_key_buffer.get_ref());
-                    }
-                }
+                self.rpt_action = Some(action);
+                self.press_multiple_key_codes(v, coord, is_oneshot);
             }
             &MultipleActions(v) => {
                 self.last_press_tracker.update_coord(coord);
@@ -2753,6 +2699,70 @@ impl<'a, const C: usize, const R: usize, T: 'a + Copy + std::fmt::Debug> Layout<
             }
         }
         CustomEvent::NoEvent
+    }
+
+    /// Press all of `keys` at `coord`. If one-shot keys are active, save them together with
+    /// `keys` for [`Action::Repeat`].
+    fn press_multiple_key_codes(&mut self, keys: &[KeyCode], coord: KCoord, is_oneshot: bool) {
+        self.last_press_tracker.update_coord(coord);
+        for &keycode in keys {
+            // BUG:
+            // In the original implementation, activating an action sequence such as b ->
+            // S-b will not type a separate instance of "B" because b is already held and
+            // wont be re-sent by the outer processing loop.
+            //
+            // FIX:
+            // If `keycode` is not a mod, suppress it for a cycle if it exists in the
+            // status. This is not expected to have any negative perceptible effects.
+            if !keycode.is_mod() && self.keycodes().any(|kc| kc == keycode) {
+                let _ = self.keys_to_suppress_for_one_cycle.push(keycode);
+            }
+            self.contextual_execution
+                .push_historical_key(&mut self.historical_keys, keycode);
+            let _ = self.states.push(NormalKey {
+                coord,
+                keycode,
+                // In Kanata, this action is only ever used with output chords. Output
+                // chords within a one-shot are ignored because someone might do something
+                // like (one-shot C-S-lalt to get 3 modifiers. These are probably intended
+                // to remain held. However, other output chords are usually used to type
+                // symbols or accented characters, e.g. S-1 or RA-a. Clearing chord keys on
+                // the next action allows a subsequent typed key to not have modifiers
+                // alongside it. But if the symbol or accented character is held down, key
+                // repeat works just fine.
+                flags: NormalKeyFlags(if is_oneshot {
+                    NORMAL_KEY_FLAG_IS_ONESHOT
+                } else {
+                    NORMAL_KEY_FLAG_CLEAR_ON_NEXT_ACTION
+                }),
+            });
+        }
+
+        let mut oneshot_coords = ArrayDeque::new();
+        if !is_oneshot {
+            oneshot_coords = self
+                .oneshot
+                .handle_press(OneShotHandlePressKey::Other(coord));
+        } else {
+            for &keycode in keys {
+                self.oneshot
+                    .add_state_to_retain(OneShotRetainableState::KeyCode { coord, kc: keycode });
+            }
+        }
+        if !oneshot_coords.is_empty() {
+            self.rpt_action = None;
+            self.rpt_multikey_key_buffer.clear();
+            for kc in self
+                .states
+                .iter()
+                .filter_map(|s| s.keycode_in_coords(&oneshot_coords))
+            {
+                let _ = self.rpt_multikey_key_buffer.push(kc);
+            }
+            for &keycode in keys {
+                let _ = self.rpt_multikey_key_buffer.push(keycode);
+            }
+        }
     }
 
     /// Obtain the index of the current active layer
@@ -3461,29 +3471,17 @@ mod test {
 
     #[test]
     fn custom_handler() {
-        fn always_tap(
-            _: QueuedIter,
-            _: KCoord,
-        ) -> (Option<WaitingAction>, bool, Option<TapHoldReason>) {
-            (Some(WaitingAction::Tap), false, None)
+        fn always_tap(_: QueuedIter, _: KCoord) -> (Option<WaitingAction>, bool) {
+            (Some(WaitingAction::Tap), false)
         }
-        fn always_hold(
-            _: QueuedIter,
-            _: KCoord,
-        ) -> (Option<WaitingAction>, bool, Option<TapHoldReason>) {
-            (Some(WaitingAction::Hold), false, None)
+        fn always_hold(_: QueuedIter, _: KCoord) -> (Option<WaitingAction>, bool) {
+            (Some(WaitingAction::Hold), false)
         }
-        fn always_nop(
-            _: QueuedIter,
-            _: KCoord,
-        ) -> (Option<WaitingAction>, bool, Option<TapHoldReason>) {
-            (Some(WaitingAction::NoOp), false, None)
+        fn always_nop(_: QueuedIter, _: KCoord) -> (Option<WaitingAction>, bool) {
+            (Some(WaitingAction::NoOp), false)
         }
-        fn always_none(
-            _: QueuedIter,
-            _: KCoord,
-        ) -> (Option<WaitingAction>, bool, Option<TapHoldReason>) {
-            (None, false, None)
+        fn always_none(_: QueuedIter, _: KCoord) -> (Option<WaitingAction>, bool) {
+            (None, false)
         }
         static LAYERS: Layers<4, 1> = &[[[
             HoldTap(&HoldTapAction {
@@ -5108,6 +5106,55 @@ mod test {
         assert_keys(&[], layout.keycodes());
     }
 
+    static RPT_ONE_SHOT_LAYERS: Layers<3, 1> = &[[[
+        OneShot(&crate::action::OneShot {
+            timeout: 100,
+            action: &k(LShift),
+            end_config: OneShotEndConfig::EndOnFirstRelease,
+        }),
+        k(A),
+        Repeat,
+    ]]];
+
+    #[test]
+    fn test_repeat_while_one_shot_active() {
+        let mut layout = Layout::new(RPT_ONE_SHOT_LAYERS);
+
+        // The one-shot is still active when Repeat is pressed.
+        for coord in 0..3 {
+            layout.event(Press(0, coord));
+            assert_eq!(CustomEvent::NoEvent, layout.tick());
+        }
+        for coord in 0..3 {
+            layout.event(Release(0, coord));
+            assert_eq!(CustomEvent::NoEvent, layout.tick());
+        }
+        assert_eq!(CustomEvent::NoEvent, layout.tick());
+        assert_keys(&[], layout.keycodes());
+
+        // Repeat again, should still have both keys
+        layout.event(Press(0, 2));
+        assert_eq!(CustomEvent::NoEvent, layout.tick());
+        assert_keys(&[LShift, A], layout.keycodes());
+    }
+
+    #[test]
+    fn test_repeat_after_layout_is_moved() {
+        let mut old = Layout::new(RPT_ONE_SHOT_LAYERS);
+        for event in [Press(0, 0), Press(0, 1), Release(0, 0), Release(0, 1)] {
+            old.event(event);
+            assert_eq!(CustomEvent::NoEvent, old.tick());
+        }
+        assert_eq!(CustomEvent::NoEvent, old.tick());
+        assert_keys(&[], old.keycodes());
+
+        // Move the layout and overwrite its old location.
+        let mut layout = std::mem::replace(&mut old, Layout::new(RPT_ONE_SHOT_LAYERS));
+        layout.event(Press(0, 2));
+        assert_eq!(CustomEvent::NoEvent, layout.tick());
+        assert_keys(&[LShift, A], layout.keycodes());
+    }
+
     #[test]
     fn test_clear_multiple_keycodes() {
         static LAYERS: Layers<2, 1> = &[[[k(A), MultipleKeyCodes(&[LCtrl, Enter].as_slice())]]];
@@ -5634,7 +5681,7 @@ mod test {
             .take_hold_activated()
             .expect("hold_activated should be set");
         assert_eq!(info.coord, (0, 0));
-        assert_eq!(info.reason, TapHoldReason::Timeout);
+        assert_eq!(info.decision_reason, Some(HoldTapReason::Timeout));
         assert!(layout.tap_hold_tracker.take_hold_activated().is_none());
     }
 
@@ -5669,7 +5716,10 @@ mod test {
             .take_tap_activated()
             .expect("tap_activated should be set");
         assert_eq!(info.coord, (0, 0));
-        assert_eq!(info.reason, TapHoldReason::ReleaseBeforeTimeout);
+        assert_eq!(
+            info.decision_reason,
+            Some(HoldTapReason::ReleaseBeforeTimeout)
+        );
         assert!(layout.tap_hold_tracker.take_tap_activated().is_none());
     }
 
@@ -5706,7 +5756,7 @@ mod test {
             .take_hold_activated()
             .expect("hold_activated should be set via waiting_into_hold");
         assert_eq!(info.coord, (0, 0));
-        assert_eq!(info.reason, TapHoldReason::PermissiveHold);
+        assert_eq!(info.decision_reason, Some(HoldTapReason::PermissiveHold));
         assert!(layout.tap_hold_tracker.take_tap_activated().is_none());
     }
 
@@ -5741,111 +5791,8 @@ mod test {
             .take_hold_activated()
             .expect("hold_activated should be set via waiting_into_hold");
         assert_eq!(info.coord, (0, 0));
-        assert_eq!(info.reason, TapHoldReason::OtherKeyPress);
+        assert_eq!(info.decision_reason, Some(HoldTapReason::OtherKeyPress));
         assert!(layout.tap_hold_tracker.take_tap_activated().is_none());
-    }
-
-    #[test]
-    fn custom_closure_fallback_reasons() {
-        // A custom closure that returns Tap with no explicit reason should get CustomTap.
-        fn custom_tap(
-            _: QueuedIter,
-            _: KCoord,
-        ) -> (Option<WaitingAction>, bool, Option<TapHoldReason>) {
-            (Some(WaitingAction::Tap), false, None)
-        }
-        // A custom closure that returns Hold with no explicit reason should get CustomHold.
-        fn custom_hold(
-            _: QueuedIter,
-            _: KCoord,
-        ) -> (Option<WaitingAction>, bool, Option<TapHoldReason>) {
-            (Some(WaitingAction::Hold), false, None)
-        }
-        // A custom closure that returns Hold with an explicit reason should propagate it.
-        fn custom_hold_with_reason(
-            _: QueuedIter,
-            _: KCoord,
-        ) -> (Option<WaitingAction>, bool, Option<TapHoldReason>) {
-            (
-                Some(WaitingAction::Hold),
-                false,
-                Some(TapHoldReason::OppositeHand),
-            )
-        }
-
-        static LAYERS_TAP: Layers<2, 1> = &[[[
-            HoldTap(&HoldTapAction {
-                timeout: 200,
-                hold: k(LAlt),
-                tap: k(Space),
-                timeout_action: k(LAlt),
-                config: HoldTapConfig::Custom(&custom_tap),
-                tap_hold_interval: 0,
-                on_press_reset_timeout_to: None,
-                require_prior_idle: None,
-            }),
-            k(A),
-        ]]];
-        static LAYERS_HOLD: Layers<2, 1> = &[[[
-            HoldTap(&HoldTapAction {
-                timeout: 200,
-                hold: k(LAlt),
-                tap: k(Space),
-                timeout_action: k(LAlt),
-                config: HoldTapConfig::Custom(&custom_hold),
-                tap_hold_interval: 0,
-                on_press_reset_timeout_to: None,
-                require_prior_idle: None,
-            }),
-            k(A),
-        ]]];
-        static LAYERS_REASON: Layers<2, 1> = &[[[
-            HoldTap(&HoldTapAction {
-                timeout: 200,
-                hold: k(LAlt),
-                tap: k(Space),
-                timeout_action: k(LAlt),
-                config: HoldTapConfig::Custom(&custom_hold_with_reason),
-                tap_hold_interval: 0,
-                on_press_reset_timeout_to: None,
-                require_prior_idle: None,
-            }),
-            k(A),
-        ]]];
-
-        // Test CustomTap fallback: custom_tap returns Tap immediately.
-        // Press → tick (enters waiting) → tick (custom fires, resolves as tap).
-        let mut layout = Layout::new(LAYERS_TAP);
-        layout.event(Press(0, 0));
-        let _ = layout.tick(); // enters waiting
-        let _ = layout.tick(); // custom fires → tap
-        let info = layout
-            .tap_hold_tracker
-            .take_tap_activated()
-            .expect("tap_activated should be set");
-        assert_eq!(info.reason, TapHoldReason::CustomTap);
-
-        // Test CustomHold fallback: custom_hold returns Hold immediately.
-        let mut layout = Layout::new(LAYERS_HOLD);
-        layout.event(Press(0, 0));
-        let _ = layout.tick();
-        let _ = layout.tick();
-        let info = layout
-            .tap_hold_tracker
-            .take_hold_activated()
-            .expect("hold_activated should be set");
-        assert_eq!(info.reason, TapHoldReason::CustomHold);
-
-        // Test explicit reason propagation: custom closure provides OppositeHand.
-        let mut layout = Layout::new(LAYERS_REASON);
-        layout.event(Press(0, 0));
-        let _ = layout.tick();
-        let _ = layout.tick();
-        let info = layout
-            .tap_hold_tracker
-            .take_hold_activated()
-            .expect("hold_activated should be set");
-        assert_eq!(info.reason, TapHoldReason::OppositeHand);
     }
 
     #[test]

@@ -1,11 +1,11 @@
 # Kanata upstream strategy for KeyPath
 
-Updated December 19, 2026. This page tracks the patches on
+Updated December 23, 2026. This page tracks the patches on
 [`malpern/kanata:keypath/bundled`](https://github.com/malpern/kanata/tree/keypath/bundled).
 
 ## Current baseline
 
-- The current stack starts at upstream main `22ddbd0` (Kanata 1.13.0).
+- The current stack starts at upstream main `224077f` (Kanata 1.13.0).
   It retains the session bridge, managed repeat, Caps Word events, snapshot
   query and physical trigger from the integration at `423a43e`.
 - KeyPath embeds Kanata in a user-session worker. The app uses an
@@ -16,6 +16,9 @@ Updated December 19, 2026. This page tracks the patches on
 - Upstream supplies the Windows gamepad cleanup, simulator JSON and macOS
   VID:PID listing. The replay excludes `2f53ae5` and `baa868c` and keeps
   the event subscription changes from `366671a` without its gamepad hunk.
+- Upstream also supplies tap-hold decision reasons. The replay drops the
+  fork's `1d79f37` implementation and keeps KeyPath's key-input, chord and
+  tap-dance events on the host's authenticated subscriptions.
 
 ## Upstream submission order
 
@@ -27,7 +30,7 @@ patches to maintain. Use maintainer feedback to adjust the order and scope.
 | 1 | Fix the gamepad caller in the `passthru_ahk` build | [#2261](https://github.com/jtroo/kanata/pull/2261) merged as `e7be2c2`. |
 | 1 | Add simulator `--json` and canonical key names (`2f53ae5`) | [#2262](https://github.com/jtroo/kanata/pull/2262) merged as `c80b333`. |
 | 1 | Show vendor and product IDs in macOS `--list` output (`baa868c`) | [#2263](https://github.com/jtroo/kanata/pull/2263) merged as `a01c1d8`. |
-| 2 | Add a reason to tap-hold activation events (`1d79f37`) | Use upstream's keylogging permission and event subscriptions. |
+| 2 | Add a reason to tap-hold activation events (`1d79f37`) | [#2277](https://github.com/jtroo/kanata/pull/2277) merged as `224077f`. |
 | 2 | Add the key-input event (`3fde082`, subscription changes in `366671a`) | Use the same permission and subscription rules. |
 | 2 | Add chord and tap-dance resolution events (`0782a95`) | Re-propose [#2077](https://github.com/jtroo/kanata/pull/2077) with those rules. We closed the earlier PR ourselves. |
 | 3 | Offer the control protocol over a Unix-domain socket (`11f0eec` through `22e94bc`) | Open an issue first. Propose an owner-only socket and same-user peer check. Keep KeyPath's session checks in the fork. |
