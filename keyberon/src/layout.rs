@@ -143,8 +143,8 @@ where
     pub chord_tap_dance_tracker: crate::chord_tap_dance_tracker::ChordTapDanceTracker,
 }
 
-pub use crate::tap_hold_tracker::{HoldActivatedInfo, TapActivatedInfo};
 pub use crate::chord_tap_dance_tracker::{ChordResolvedInfo, TapDanceResolvedInfo};
+pub use crate::tap_hold_tracker::{HoldActivatedInfo, TapActivatedInfo};
 
 struct ActionDesc<'b, 'a, T: core::fmt::Debug>(&'b Action<'a, T>);
 
@@ -1549,8 +1549,7 @@ impl<'a, const C: usize, const R: usize, T: 'a + Copy + std::fmt::Debug> Layout<
                 .set_tap_activated(coord, &w.config, w.decision_reason);
             match &w.config {
                 WaitingConfig::Chord(_) => {
-                    let mut keys =
-                        crate::chord_tap_dance_tracker::ChordKeyArray::new();
+                    let mut keys = crate::chord_tap_dance_tracker::ChordKeyArray::new();
                     let _ = keys.push_back(coord);
                     if let Some(ref pq) = pq {
                         for &c in pq.iter() {
@@ -1561,8 +1560,11 @@ impl<'a, const C: usize, const R: usize, T: 'a + Copy + std::fmt::Debug> Layout<
                         .set_chord_resolved(keys, &ActionDesc(tap));
                 }
                 WaitingConfig::TapDance(tds) => {
-                    self.chord_tap_dance_tracker
-                        .set_tap_dance_resolved(coord, tds.num_taps, &ActionDesc(tap));
+                    self.chord_tap_dance_tracker.set_tap_dance_resolved(
+                        coord,
+                        tds.num_taps,
+                        &ActionDesc(tap),
+                    );
                 }
                 WaitingConfig::HoldTap(..) => {}
             }
