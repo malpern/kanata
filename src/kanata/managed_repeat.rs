@@ -82,13 +82,13 @@ impl Kanata {
         // Remove timers for keys no longer in cur_keys (physically released).
         state.timers.retain(|_osc, timer| {
             let kc: KeyCode = timer.osc.into();
-            self.cur_keys.contains(&kc)
+            self.cur_keys.contains(&kc) && !self.sequence_state.is_hidden(kc)
         });
 
         // Start timers for newly pressed non-modifier keys.
         for k in self.cur_keys.iter() {
             let osc: OsCode = (*k).into();
-            if osc.is_modifier() {
+            if osc.is_modifier() || self.sequence_state.is_hidden(*k) {
                 continue;
             }
             if state.timers.contains_key(&osc) {

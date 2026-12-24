@@ -654,3 +654,166 @@ mod tcp_seq_state {
         );
     }
 }
+
+const HIDDEN_CFG: &str = "
+    (defsrc 0 esc a b)
+    (deflayer base (sequence 100 hidden-suppressed) scnl n n)
+    (defvirtualkeys out z)
+    (defseq out (n p))
+    ";
+
+#[test]
+fn hidden_sequence_releases() {
+    for (input, output) in [
+        ("d:n u:n d:p u:p", "dn:Z up:Z"),
+        ("d:n d:p t:10 u:p u:n", "dn:Z up:Z"),
+        // Two physical keys with the same output, both held at completion.
+        ("d:a d:b d:p t:10 u:p u:b u:a", "dn:Z up:Z"),
+        ("d:n d:x u:x u:n", ""),
+        ("d:n u:n t:110", ""),
+        ("d:n t:110 r:n u:n", ""),
+        ("d:a d:esc u:esc t:10 r:a u:a", ""),
+        // Restart while N is held, then use it again in the new sequence.
+        ("d:n d:0 u:0 u:n d:n u:n d:p u:p", "dn:Z up:Z"),
+    ] {
+        let keys = format!("d:0 u:0 {input} t:10 d:n u:n t:10");
+        let actual = simulate(HIDDEN_CFG, &keys).no_time().to_ascii();
+        assert_eq!(format!("{output} dn:N up:N").trim(), actual, "{input}");
+    }
+}
+
+#[test]
+fn hidden_sequence_held_modifier() {
+    for (input, output) in [
+        ("d:n u:n d:p u:p", "dn:LShift dn:Z up:Z dn:F up:F up:LShift"),
+        ("d:n d:esc u:esc u:n", "dn:LShift dn:F up:F up:LShift"),
+        ("d:n t:110 u:n", "dn:LShift dn:F up:F up:LShift"),
+    ] {
+        let keys = format!("d:lsft d:0 u:0 {input} t:10 d:f u:f u:lsft t:10");
+        assert_eq!(
+            output,
+            simulate(HIDDEN_CFG, &keys).no_time().to_ascii(),
+            "{input}"
+        );
+    }
+    // Releasing an unrelated modifier during matching must still reach the OS.
+    let early_up = "d:lsft d:0 u:0 d:n u:lsft u:n d:p u:p t:10";
+    assert_eq!(
+        "dn:LShift up:LShift dn:Z up:Z",
+        simulate(HIDDEN_CFG, early_up).no_time().to_ascii(),
+    );
+}
+
+#[test]
+fn hidden_sequence_repeat_after_timeout() {
+    let keys = "d:f d:0 u:0 d:n t:140 r:n r:f t:10 u:n u:f t:10";
+    assert_eq!(
+        "dn:F dn:F up:F",
+        simulate(HIDDEN_CFG, keys).no_time().to_ascii()
+    );
+}
+
+#[test]
+fn hidden_sequence_chords() {
+    for (sequence, input) in [
+        ("S-(n p)", "d:lsft d:n u:n d:p u:p u:lsft"),
+        ("S-(n p)", "d:rsft d:n u:n d:p u:p u:rsft"),
+        ("O-(n p)", "d:n d:p u:p u:n"),
+        ("O-(n p) f", "d:n d:p u:p u:n d:f u:f"),
+    ] {
+        let cfg = HIDDEN_CFG.replace("(n p)", &format!("({sequence})"));
+        let keys = format!("d:0 u:0 {input} t:10");
+        assert_eq!(
+            "dn:Z up:Z",
+            simulate(cfg, keys).no_time().to_ascii(),
+            "{sequence}"
+        );
+    }
+}
+
+#[test]
+fn hidden_sequence_delay_type() {
+    let cfg = HIDDEN_CFG.replace("hidden-suppressed", "hidden-delay-type");
+    for (input, output) in [
+        ("d:n u:n d:p u:p", "dn:Z up:Z"),
+        ("d:n d:x u:x u:n", "dn:N up:N dn:X up:X"),
+        ("d:n d:esc u:esc u:n", "dn:N up:N"),
+        ("d:n t:110 r:n u:n", "dn:N up:N"),
+    ] {
+        let keys = format!("d:0 u:0 {input} t:10");
+        assert_eq!(
+            output,
+            simulate(&cfg, &keys).no_time().to_ascii(),
+            "{input}"
+        );
+    }
+}
+
+#[test]
+fn hidden_sequence_output_reuses_held_input() {
+    let cfg = HIDDEN_CFG.replace("out z", "out C-p");
+    let keys = "d:0 u:0 d:n u:n d:p t:20 u:p t:10";
+    assert_eq!(
+        "dn:LCtrl dn:P up:LCtrl up:P",
+        simulate(cfg.as_str(), keys).no_time().to_ascii()
+    );
+}
+
+#[test]
+fn hidden_sequence_uses_the_actual_shift_key() {
+    let cfg = HIDDEN_CFG.replace("(n p)", "(S-(n p))");
+    // Right Shift matches the same chord as Left Shift. Only the former
+    // belongs to this sequence, so Left Shift must still be down for F.
+    assert_eq!(
+        "dn:LShift dn:Z up:Z dn:F up:F up:LShift",
+        simulate(
+            cfg.as_str(),
+            "d:lsft d:0 u:0 d:rsft d:n u:n d:p u:p t:10 u:rsft d:f u:f u:lsft t:10",
+        )
+        .no_time()
+        .to_ascii(),
+    );
+    // A right modifier can also be part of the action.
+    let cfg = cfg.replace("out z", "out RS-p");
+    assert_eq!(
+        "dn:RShift dn:P up:RShift up:P",
+        simulate(
+            cfg.as_str(),
+            "d:0 u:0 d:rsft d:n u:n d:p t:10 u:p u:rsft t:10"
+        )
+        .no_time()
+        .to_ascii(),
+    );
+}
+
+#[test]
+fn hidden_sequence_always_on_does_not_retrigger_itself() {
+    let cfg = "
+        (defcfg sequence-always-on yes sequence-input-mode hidden-suppressed)
+        (defsrc n b)
+        (deflayer base n b)
+        (defvirtualkeys same n next (unicode x))
+        (defseq same (n) next (b))
+        ";
+    // A self-mapping must not keep injecting itself ahead of B in the queue.
+    assert_eq!(
+        "outU:x",
+        simulate(cfg, "d:n u:n t:30 d:b u:b t:10").no_time()
+    );
+}
+
+#[test]
+fn hidden_sequence_output_reuses_override() {
+    let cfg = "
+        (defsrc 0 a)
+        (deflayer base (sequence 100 hidden-suppressed) a)
+        (defoverrides (a) (n))
+        (defvirtualkeys out C-n)
+        (defseq out (n))
+        ";
+    let keys = "d:0 u:0 d:a t:30 u:a t:20 d:f u:f t:10";
+    assert_eq!(
+        "dn:LCtrl dn:N up:LCtrl up:N dn:F up:F",
+        simulate(cfg, keys).no_time().to_ascii(),
+    );
+}

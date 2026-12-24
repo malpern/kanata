@@ -8,8 +8,23 @@ pub enum SequenceActivity {
 
 use SequenceActivity::*;
 
+struct HiddenKey {
+    key: KeyCode,
+    source: HiddenKeySource,
+}
+
+enum HiddenKeySource {
+    Held,
+    Override,
+    // A successful match removed this key from the layout.
+    Consumed,
+}
+
 pub struct SequenceState {
-    /// Unmangled sequence of keys pressed for hidden-delay-type.
+    /// Presses withheld from the OS. A key may outlive cancellation, timeout
+    /// or a new leader, so activate() must not clear these.
+    hidden_keys: Vec<HiddenKey>,
+    /// Original keys for delayed replay and for releasing matched hidden keys.
     pub raw_oscs: Vec<OsCode>,
     /// Keeps track of standard sequence state.
     /// This includes regular keys, e.g. `a b c`
@@ -35,6 +50,7 @@ pub struct SequenceState {
 impl SequenceState {
     pub fn new() -> Self {
         Self {
+            hidden_keys: vec![],
             raw_oscs: vec![],
             sequence: vec![],
             overlapped_sequence: vec![],
@@ -56,6 +72,47 @@ impl SequenceState {
         self.overlapped_sequence.clear();
         self.activity = Active;
         self.noerase_count = 0;
+    }
+
+    pub(super) fn hide_press(&mut self, key: KeyCode, overrides: &OverrideStates) {
+        if self.sequence_input_mode != SequenceInputMode::VisibleBackspaced {
+            let source = if overrides.is_output(key.into()) {
+                HiddenKeySource::Override
+            } else {
+                HiddenKeySource::Held
+            };
+            self.hidden_keys.push(HiddenKey { key, source });
+        }
+    }
+
+    pub(super) fn is_hidden(&self, key: KeyCode) -> bool {
+        self.hidden_keys.iter().any(|h| h.key == key)
+    }
+
+    /// Retire withheld presses without sending releases. A virtual action may
+    /// reuse a key consumed by a match with no intervening empty tick. In
+    /// always-on mode that would feed a self-mapping back into the matcher.
+    pub(super) fn reconcile_hidden(
+        &mut self,
+        prev: &mut Vec<KeyCode>,
+        current: &[KeyCode],
+        overrides: &OverrideStates,
+        always_on: bool,
+    ) {
+        self.hidden_keys.retain(|h| {
+            let same_press = match h.source {
+                HiddenKeySource::Held => true,
+                // The next action clears the override's input. Its output
+                // can immediately be pressed again by the action itself.
+                HiddenKeySource::Override => overrides.is_output(h.key.into()),
+                HiddenKeySource::Consumed => false,
+            };
+            if (same_press || always_on) && current.contains(&h.key) {
+                return true;
+            }
+            prev.retain(|k| *k != h.key);
+            false
+        });
     }
 
     pub fn is_active(&self) -> bool {
@@ -273,7 +330,26 @@ pub(super) fn do_successful_sequence_termination<'a>(
         EndSequenceType::Overlap => &state.overlapped_sequence,
     };
     match state.sequence_input_mode {
-        SequenceInputMode::HiddenSuppressed | SequenceInputMode::HiddenDelayType => {}
+        SequenceInputMode::HiddenSuppressed | SequenceInputMode::HiddenDelayType => {
+            // Matching normalizes right modifiers to left. Consume only the
+            // actual hidden presses in the matched suffix, preserving a
+            // modifier that was already down before the leader.
+            let count = sequence
+                .iter()
+                .filter(|&&k| k != KEY_OVERLAP_MARKER)
+                .count();
+            let matched = &state.raw_oscs[state.raw_oscs.len().saturating_sub(count)..];
+            layout.states.retain(|s| {
+                if let State::NormalKey { keycode, .. } = s
+                    && let Some(h) = state.hidden_keys.iter_mut().find(|h| h.key == *keycode)
+                    && matched.contains(&OsCode::from(*keycode))
+                {
+                    h.source = HiddenKeySource::Consumed;
+                    return false;
+                }
+                true
+            });
+        }
         SequenceInputMode::VisibleBackspaced => {
             // Release mod keys and backspace because they can cause backspaces to mess up.
             layout.states.retain(|s| match s {
@@ -320,17 +396,17 @@ pub(super) fn do_successful_sequence_termination<'a>(
                     }
                 }
             }
+            for k in sequence.iter().copied() {
+                if k == KEY_OVERLAP_MARKER {
+                    continue;
+                }
+                let kc = KeyCode::from(OsCode::from(k & MASK_KEYCODES));
+                layout.states.retain(|s| match s {
+                    State::NormalKey { keycode, .. } => kc != *keycode,
+                    _ => true,
+                });
+            }
         }
-    }
-    for k in sequence.iter().copied() {
-        if k == KEY_OVERLAP_MARKER {
-            continue;
-        };
-        let kc = KeyCode::from(OsCode::from(k & MASK_KEYCODES));
-        layout.states.retain(|s| match s {
-            State::NormalKey { keycode, .. } => kc != *keycode,
-            _ => true,
-        });
     }
     layout.event_to_front(Event::Release(i, j));
     layout.event_to_front(Event::Press(i, j));

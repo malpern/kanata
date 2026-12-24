@@ -324,3 +324,27 @@ fn managed_repeat_unlisted_defaults_to_previous_behavior() {
         "unlisted keys should still repeat by default for compatibility: {result}"
     );
 }
+
+#[test]
+fn hidden_sequence_skips_managed_repeat() {
+    let cfg = "
+        (defcfg managed-repeat yes managed-repeat-unlisted no)
+        (defrepeat (n 40 12) (f 40 12))
+        (defsrc 0 n esc)
+        (deflayer base (sequence 100 hidden-suppressed) n scnl)
+        (defvirtualkeys out z)
+        (defseq out (n p))
+        ";
+    for (input, output) in [
+        ("d:n t:70 u:n d:p u:p", "dn:Z up:Z"),
+        ("d:n t:140 u:n", ""),
+        ("d:n d:esc u:esc t:60 u:n", ""),
+    ] {
+        let keys = format!("d:0 u:0 {input} t:10");
+        assert_eq!(output, simulate(cfg, &keys).no_time().to_ascii(), "{input}");
+    }
+    let normal = simulate(cfg, "d:0 u:0 d:n t:140 u:n t:10 d:n t:60 u:n t:10");
+    assert_eq!("dn:N up:N dn:N up:N dn:N up:N", normal.no_time().to_ascii());
+    let other = simulate(cfg, "d:f d:0 u:0 d:n t:60 u:n u:f t:10");
+    assert_eq!("dn:F up:F dn:F up:F dn:F up:F", other.no_time().to_ascii());
+}

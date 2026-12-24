@@ -4,6 +4,10 @@ impl Kanata {
     // The embedded session receives hardware repeats even for managed keys.
     // Decide after mapping so unlisted outputs keep native repeat.
     fn write_hardware_repeat(&mut self, osc: OsCode) -> std::io::Result<()> {
+        // A mapped sequence key may still be held after cancellation.
+        if self.sequence_state.is_hidden(osc.into()) {
+            return Ok(());
+        }
         if !osc.is_modifier()
             && self
                 .managed_repeat_state

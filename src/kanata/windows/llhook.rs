@@ -207,6 +207,10 @@ impl Kanata {
         // in contrast to releasing Windows VK codes which could.
         log::debug!("synchronizing kanata keystates with windows");
         for pvk in self.prev_keys.iter() {
+            // A hidden sequence press is intentionally absent from Windows.
+            if self.sequence_state.is_hidden(*pvk) {
+                continue;
+            }
             // Check 1 : each pvk is expected to be pressed.
             let osc: OsCode = pvk.into();
 

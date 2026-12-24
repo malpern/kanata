@@ -62,6 +62,11 @@ impl OverrideStates {
         oscs.extend(self.oscs_to_add.iter().copied().map(KeyCode::from));
     }
 
+    /// Whether the last override pass supplied this output.
+    pub fn is_output(&self, osc: OsCode) -> bool {
+        self.oscs_to_add.contains(&osc)
+    }
+
     pub fn removed_oscs(&self) -> impl Iterator<Item = OsCode> + '_ {
         self.oscs_to_remove.iter().copied()
     }
