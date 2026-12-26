@@ -992,6 +992,49 @@ impl Kanata {
         }
     }
 
+    /// Do a requested live reload once no keystroke would be lost to it.
+    pub(crate) fn live_reload_if_ready(&mut self, tx: &Option<Sender<ServerMessage>>) {
+        // Note regarding the ticks_since_idle check below:
+        // After 1 second if live reload is still not done, there might be a key in a stuck
+        // state. One known instance where this happens is Win+L to lock the screen in
+        // Windows with the LLHOOK mechanism. The release of Win and L keys will not be
+        // caught by the kanata process when on the lock screen. However, the OS knows that
+        // these keys have released - only the kanata state is wrong. And since kanata has
+        // a key in a stuck state, without this 1s fallback, live reload would never
+        // activate. Having this fallback allows live reload to happen which resets the
+        // kanata states.
+        if !self.live_reload_requested
+            || !(self.no_output_owed_to_layout() || self.ticks_since_idle > 1000)
+        {
+            return;
+        }
+        self.live_reload_requested = false;
+        if let Err(e) = self.do_live_reload(tx) {
+            log::error!("live reload failed {e}");
+        }
+    }
+
+    /// Whether every key pressed so far has been fully typed. A reload replaces the
+    /// layout, and with it any key that is queued or still undecided (tap-hold,
+    /// tap-dance, chord), a one-shot waiting for its key, and the rest of a macro.
+    /// None of those need be in `cur_keys` yet.
+    fn no_output_owed_to_layout(&self) -> bool {
+        let layout = self.layout.b();
+        self.prev_keys.is_empty()
+            && self.cur_keys.is_empty()
+            && layout.queue.is_empty()
+            && layout.waiting.is_none()
+            && layout.extra_waiting.is_empty()
+            && (layout.oneshot.timeout == 0 || layout.oneshot.keys.is_empty())
+            && layout.tap_dance_eager.is_none()
+            && layout.action_queue.is_empty()
+            && layout.active_sequences.is_empty()
+            && layout
+                .chords_v2
+                .as_ref()
+                .is_none_or(|chords| chords.is_idle_chv2())
+    }
+
     pub(crate) fn do_live_reload(&mut self, _tx: &Option<Sender<ServerMessage>>) -> Result<()> {
         let mut cfg = match cfg::new_from_file(&self.cfg_paths[self.cur_cfg_idx]) {
             Ok(c) => c,
@@ -1302,24 +1345,7 @@ impl Kanata {
         let ms_elapsed = self.get_ms_elapsed();
         self.tick_elapsed(ms_elapsed, tx)?;
 
-        if self.live_reload_requested
-            && ((self.prev_keys.is_empty() && self.cur_keys.is_empty())
-                || self.ticks_since_idle > 1000)
-        {
-            // Note regarding the ticks_since_idle check above:
-            // After 1 second if live reload is still not done, there might be a key in a stuck
-            // state. One known instance where this happens is Win+L to lock the screen in
-            // Windows with the LLHOOK mechanism. The release of Win and L keys will not be
-            // caught by the kanata process when on the lock screen. However, the OS knows that
-            // these keys have released - only the kanata state is wrong. And since kanata has
-            // a key in a stuck state, without this 1s fallback, live reload would never
-            // activate. Having this fallback allows live reload to happen which resets the
-            // kanata states.
-            self.live_reload_requested = false;
-            if let Err(e) = self.do_live_reload(tx) {
-                log::error!("live reload failed {e}");
-            }
-        }
+        self.live_reload_if_ready(tx);
 
         #[cfg(feature = "perf_logging")]
         log::info!("ms elapsed: {ms_elapsed}");
@@ -3157,15 +3183,7 @@ impl Kanata {
                             k.last_tick = now;
 
                             // Check for live reload BEFORE processing the key event
-                            if k.live_reload_requested
-                                && ((k.prev_keys.is_empty() && k.cur_keys.is_empty())
-                                    || k.ticks_since_idle > 1000)
-                            {
-                                k.live_reload_requested = false;
-                                if let Err(e) = k.do_live_reload(&tx) {
-                                    log::error!("live reload failed {e}");
-                                }
-                            }
+                            k.live_reload_if_ready(&tx);
 
                             let iter_start = web_time::Instant::now();
 
@@ -3271,15 +3289,7 @@ impl Kanata {
 
                             let mut k = kanata.lock();
                             // Check for live reload BEFORE processing the key event
-                            if k.live_reload_requested
-                                && ((k.prev_keys.is_empty() && k.cur_keys.is_empty())
-                                    || k.ticks_since_idle > 1000)
-                            {
-                                k.live_reload_requested = false;
-                                if let Err(e) = k.do_live_reload(&tx) {
-                                    log::error!("live reload failed {e}");
-                                }
-                            }
+                            k.live_reload_if_ready(&tx);
 
                             let iter_start = web_time::Instant::now();
 

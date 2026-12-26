@@ -133,6 +133,7 @@ mod chord_sim_tests;
 mod delay_tests;
 mod gamepad_sim_tests;
 mod layer_sim_tests;
+mod live_reload_tests;
 mod macro_sim_tests;
 mod managed_repeat_tests;
 mod mouse_sim_tests;
