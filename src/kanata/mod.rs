@@ -1035,6 +1035,39 @@ impl Kanata {
                 .is_none_or(|chords| chords.is_idle_chv2())
     }
 
+    /// Layers held by a physical key, as they are in the next config. The finger is
+    /// still on the key, so its layer lasts until the release. Layers are matched by
+    /// name because a reload can move them; one that is gone ends with the reload.
+    /// Nothing is kept once the 1 second fallback assumes a stuck key.
+    fn held_layers_in(
+        &self,
+        next: &[cfg::LayerInfo],
+    ) -> Vec<State<'static, &'static CustomAction>> {
+        if !self.no_output_owed_to_layout() {
+            return vec![];
+        }
+        self.layout
+            .b()
+            .states
+            .iter()
+            .filter_map(|state| match state {
+                State::LayerModifier {
+                    value,
+                    coord,
+                    flags,
+                } if coord.0 == NORMAL_KEY_ROW => {
+                    let name = &self.layer_info.get(*value)?.name;
+                    Some(State::LayerModifier {
+                        value: next.iter().position(|layer| &layer.name == name)?,
+                        coord: *coord,
+                        flags: *flags,
+                    })
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
     pub(crate) fn do_live_reload(&mut self, _tx: &Option<Sender<ServerMessage>>) -> Result<()> {
         let mut cfg = match cfg::new_from_file(&self.cfg_paths[self.cur_cfg_idx]) {
             Ok(c) => c,
@@ -1060,7 +1093,9 @@ impl Kanata {
         // Presses held across the reload can never see their release in the
         // new layout, and their source actions lived in the old config.
         self.consumed_mod_presses.clear();
+        let held_layers = self.held_layers_in(&cfg.layer_info);
         self.layout = cfg.layout;
+        self.layout.bm().states.extend(held_layers);
         self.key_outputs = cfg.key_outputs;
         self.layer_info = cfg.layer_info;
         self.sequences = cfg.sequences;

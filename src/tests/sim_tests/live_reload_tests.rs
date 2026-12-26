@@ -4,7 +4,7 @@ use super::*;
 
 const CFG: &str = "
  (defcfg concurrent-tap-hold yes)
- (defsrc a d k m q w e r t g o)
+ (defsrc a d k m q w e r t g o l)
  (deflayer base
    a
    (tap-hold 200 200 d lsft)
@@ -14,8 +14,9 @@ const CFG: &str = "
    e r
    (tap-dance-eager 200 (k y))
    (tap-hold 200 200 g lctl)
-   (one-shot 200 (layer-while-held next)))
- (deflayer next c _ _ _ _ _ _ _ _ _ _)
+   (one-shot 200 (layer-while-held next))
+   (layer-while-held next))
+ (deflayer next c _ _ _ _ _ _ _ _ _ _ _)
  (defchords pair 50 (q) q (w) w (q w) z)
  (defchordsv2 (e r) x 50 all-released ())
 ";
@@ -27,6 +28,11 @@ fn type_across_reload(name: &str, input: &str, at: usize) -> String {
     std::fs::create_dir_all(&dir).expect("a writable temp dir");
     let path = dir.join("reload.kbd");
     let next = CFG.replace("(deflayer base\n   a", "(deflayer base\n   b");
+    // Another layer moves the held one along: it is found by name, not by place.
+    let next = next.replace(
+        "(deflayer next",
+        "(deflayer added f _ _ _ _ _ _ _ _ _ _ _)\n (deflayer next",
+    );
     std::fs::write(&path, next).expect("a writable config");
     k.cfg_paths = vec![path];
     k.cur_cfg_idx = 0;
@@ -97,6 +103,11 @@ fn live_reload_while_typing_keeps_every_key() {
             "one-shot-layer",
             "d:o t:10 u:o t:60 d:a t:20 u:a t:400 d:a t:20 u:a t:20",
             "CB",
+        ),
+        (
+            "held-layer",
+            "d:l t:70 d:a t:20 u:a t:1500 d:a t:20 u:a t:20 u:l t:400 d:a t:20 u:a t:20",
+            "CCB",
         ),
         ("macro", "d:m t:20 u:m t:400 d:a t:20 u:a t:20", "MMB"),
         (
